@@ -12,6 +12,7 @@
 namespace Symfony\Component\DependencyInjection\Loader\Configurator;
 
 use Jose\Component\Core\JWK;
+use Jose\Component\Core\JWKSet;
 use Symfony\Bundle\SecurityBundle\Controller\OidcLoginBackChannelLogoutController;
 use Symfony\Bundle\SecurityBundle\Controller\OidcLoginStartController;
 use Symfony\Component\Security\Http\Authenticator\Oidc\OidcClient;
@@ -33,6 +34,7 @@ use Symfony\Component\Security\Http\OAuth2\Dpop\DpopProofFactory;
 use Symfony\Component\Security\Http\Oidc\OidcBackChannelLogout;
 use Symfony\Component\Security\Http\Oidc\OidcDiscovery;
 use Symfony\Component\Security\Http\Oidc\OidcEndedSessions;
+use Symfony\Component\Security\Http\Oidc\OidcJweDecrypter;
 use Symfony\Component\Security\Http\Oidc\OidcLogoutToken;
 
 return static function (ContainerConfigurator $container) {
@@ -56,6 +58,8 @@ return static function (ContainerConfigurator $container) {
                 abstract_arg('firewall event dispatcher'),
                 // replaced by the firewall proof factory, unless the firewall binds nothing to a key
                 null,
+                // replaced by the firewall decrypter, unless nothing is encrypted for this client
+                null,
             ])
 
         ->set('security.authenticator.oidc_login.signature_verifier', OidcSignatureVerifier::class)
@@ -68,6 +72,23 @@ return static function (ContainerConfigurator $container) {
                 abstract_arg('default JWKS cache TTL'),
                 abstract_arg('enforce key usage verification'),
                 service('clock'),
+            ])
+
+        ->set('security.authenticator.oidc_login.jwe_decrypter', OidcJweDecrypter::class)
+            ->abstract()
+            ->factory([OidcJweDecrypter::class, 'fromAlgorithmNames'])
+            ->args([
+                abstract_arg('decryption keyset'),
+                abstract_arg('encryption algorithms'),
+                service('clock'),
+                abstract_arg('allowed time drift'),
+            ])
+
+        ->set('security.authenticator.oidc_login.jwe_decrypter.keyset', JWKSet::class)
+            ->abstract()
+            ->factory([JWKSet::class, 'createFromJson'])
+            ->args([
+                abstract_arg('JSON-encoded JWKSet'),
             ])
 
         ->set('security.authenticator.oidc_login.id_token', OidcIdToken::class)

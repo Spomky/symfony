@@ -25,6 +25,8 @@ use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\NoClientAuthenti
 
 class OidcLoginFactoryTest extends TestCase
 {
+    private const DECRYPTION_KEYSET = '{"keys":[{"kty":"EC","crv":"P-256","x":"0QEAsI1wGI-dmYatdUZoWSRWggLEpyzopuhwk-YUnA4","y":"KYl-qyZ26HobuYwlQh-r0iHX61thfP82qqEku7i0woo","d":"iA_TV2zvftni_9aFAQwFO_9aypfJFCSpcCyevDvz220"}]}';
+
     /**
      * A JSON-encoded private JWK, the shape the "private_key_jwt" method takes its key in.
      */
@@ -1867,6 +1869,95 @@ class OidcLoginFactoryTest extends TestCase
         $this->expectException(InvalidConfigurationException::class);
         $this->expectExceptionMessage('The value "HS256" is not allowed for path "oidc-login.dpop.algorithm".');
 
+        $this->processConfig($config, new OidcLoginFactory());
+    }
+
+    /**
+     * The decrypter reaches the authenticator, which opens the ID token before reading it.
+     */
+    public function testTheDecrypterIsBuiltFromTheConfiguration()
+    {
+        // Given
+        $container = new ContainerBuilder();
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => ['client_secret_basic' => 'a-secret'],
+            'encryption' => ['keyset' => self::DECRYPTION_KEYSET, 'algorithms' => ['ECDH-ES', 'A256GCM']],
+        ];
+
+        // When
+        $factory = new OidcLoginFactory();
+        $factory->createAuthenticator($container, 'main', $this->processConfig($config, $factory), 'userprovider');
+
+        // Then
+        $decrypter = $container->getDefinition('security.authenticator.oidc_login.jwe_decrypter.main');
+        $this->assertSame('security.authenticator.oidc_login.jwe_decrypter', $decrypter->getParent());
+        $this->assertSame(['ECDH-ES', 'A256GCM'], $decrypter->getArgument(1));
+        $this->assertSame(self::DECRYPTION_KEYSET, $decrypter->getArgument(0)->getArgument(0));
+
+        $authenticator = $container->getDefinition('security.authenticator.oidc_login.main');
+        $this->assertEquals(new Reference('security.authenticator.oidc_login.jwe_decrypter.main'), $authenticator->getArgument(14));
+        $this->assertFalse($authenticator->getArgument(8)['enforce_encryption']);
+    }
+
+    public function testTheEnforcedEncryptionReachesTheAuthenticator()
+    {
+        // Given
+        $container = new ContainerBuilder();
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => ['client_secret_basic' => 'a-secret'],
+            'encryption' => ['keyset' => self::DECRYPTION_KEYSET, 'algorithms' => ['ECDH-ES', 'A256GCM'], 'enforce' => true],
+        ];
+
+        // When
+        $factory = new OidcLoginFactory();
+        $factory->createAuthenticator($container, 'main', $this->processConfig($config, $factory), 'userprovider');
+
+        // Then
+        $this->assertTrue($container->getDefinition('security.authenticator.oidc_login.main')->getArgument(8)['enforce_encryption']);
+    }
+
+    /**
+     * Nothing is opened unless the firewall says a provider writes in private.
+     */
+    public function testNothingIsWiredForEncryptionByDefault()
+    {
+        // Given
+        $container = new ContainerBuilder();
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => ['client_secret_basic' => 'a-secret'],
+        ];
+
+        // When
+        $factory = new OidcLoginFactory();
+        $factory->createAuthenticator($container, 'main', $this->processConfig($config, $factory), 'userprovider');
+
+        // Then
+        $this->assertFalse($container->hasDefinition('security.authenticator.oidc_login.jwe_decrypter.main'));
+        $authenticator = $container->getDefinition('security.authenticator.oidc_login.main');
+        $this->assertNull($authenticator->getArgument(14));
+        $this->assertFalse($authenticator->getArgument(8)['enforce_encryption']);
+    }
+
+    public function testTheEncryptionNodeRequiresAtLeastOneAlgorithm()
+    {
+        // Given
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => ['client_secret_basic' => 'a-secret'],
+            'encryption' => ['keyset' => self::DECRYPTION_KEYSET, 'algorithms' => []],
+        ];
+
+        // Then
+        $this->expectException(InvalidConfigurationException::class);
+
+        // When
         $this->processConfig($config, new OidcLoginFactory());
     }
 

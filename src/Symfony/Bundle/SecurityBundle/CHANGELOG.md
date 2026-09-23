@@ -1,6 +1,11 @@
 CHANGELOG
 =========
 
+8.3
+---
+
+ * Add the `encryption` option to the `oidc_login` authenticator, opening an ID token the provider encrypted for this client (OIDC Core 1.0, Section 3.1.3.7)
+
 8.2
 ---
 

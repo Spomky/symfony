@@ -13,6 +13,11 @@ namespace Symfony\Component\Security\Http\Tests\Authenticator;
 
 use Jose\Component\Core\AlgorithmManager;
 use Jose\Component\Core\JWK;
+use Jose\Component\Core\JWKSet;
+use Jose\Component\Encryption\Algorithm\ContentEncryption\A256GCM;
+use Jose\Component\Encryption\Algorithm\KeyEncryption\ECDHES;
+use Jose\Component\Encryption\JWEBuilder;
+use Jose\Component\Encryption\Serializer\CompactSerializer as JweCompactSerializer;
 use Jose\Component\Signature\Algorithm\ES256;
 use Jose\Component\Signature\JWSBuilder;
 use Jose\Component\Signature\Serializer\CompactSerializer;
@@ -56,12 +61,21 @@ use Symfony\Component\Security\Http\Event\OidcAuthorizationRequestEvent;
 use Symfony\Component\Security\Http\HttpUtils;
 use Symfony\Component\Security\Http\OAuth2\Dpop\DpopProofFactory;
 use Symfony\Component\Security\Http\Oidc\OidcDiscovery;
+use Symfony\Component\Security\Http\Oidc\OidcJweDecrypter;
 use Symfony\Component\Security\Http\SecurityRequestAttributes;
 use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 
 #[AllowMockObjectsWithoutExpectations]
 class OidcLoginAuthenticatorTest extends TestCase
 {
+    private const DECRYPTION_JWK = [
+        'kty' => 'EC',
+        'crv' => 'P-256',
+        'x' => '0QEAsI1wGI-dmYatdUZoWSRWggLEpyzopuhwk-YUnA4',
+        'y' => 'KYl-qyZ26HobuYwlQh-r0iHX61thfP82qqEku7i0woo',
+        'd' => 'iA_TV2zvftni_9aFAQwFO_9aypfJFCSpcCyevDvz220',
+    ];
+
     private const DPOP_JWK = [
         'kty' => 'EC',
         'crv' => 'P-256',
@@ -1999,6 +2013,108 @@ class OidcLoginAuthenticatorTest extends TestCase
         return $request;
     }
 
+    /**
+     * OIDC Core 1.0, Section 3.1.3.7: an ID token a provider wrote for this client and
+     * nobody else is opened before anything is read from it.
+     */
+    public function testAuthenticateOpensAnEncryptedIdToken()
+    {
+        // Given
+        $nonce = bin2hex(random_bytes(16));
+        $state = bin2hex(random_bytes(16));
+        $this->oidcClient->method('exchangeCode')->willReturn([
+            'access_token' => 'access-123',
+            'id_token' => self::encrypt($this->buildIdToken(['nonce' => $nonce]), ['cty' => 'JWT']),
+        ]);
+        $this->oidcClient->method('fetchUserInfo')->willReturn(['sub' => 'user-42']);
+
+        // When
+        $authenticator = $this->createAuthenticator(jweDecrypter: self::createJweDecrypter());
+        $passport = $authenticator->authenticate($this->createCallbackRequest($state, $nonce));
+
+        // Then
+        $this->assertSame('user-42', $passport->getBadge(UserBadge::class)->getUserIdentifier());
+    }
+
+    /**
+     * A provider that has not been migrated yet is not a failure by default.
+     */
+    public function testAuthenticateAcceptsAnIdTokenInTheClearWhenNothingIsEnforced()
+    {
+        // Given
+        $nonce = bin2hex(random_bytes(16));
+        $state = bin2hex(random_bytes(16));
+        $this->oidcClient->method('exchangeCode')->willReturn([
+            'access_token' => 'access-123',
+            'id_token' => $this->buildIdToken(['nonce' => $nonce]),
+        ]);
+        $this->oidcClient->method('fetchUserInfo')->willReturn(['sub' => 'user-42']);
+
+        // When
+        $authenticator = $this->createAuthenticator(jweDecrypter: self::createJweDecrypter());
+        $passport = $authenticator->authenticate($this->createCallbackRequest($state, $nonce));
+
+        // Then
+        $this->assertSame('user-42', $passport->getBadge(UserBadge::class)->getUserIdentifier());
+    }
+
+    public function testAuthenticateRefusesAnIdTokenInTheClearWhenAnEncryptionIsEnforced()
+    {
+        // Given
+        $nonce = bin2hex(random_bytes(16));
+        $state = bin2hex(random_bytes(16));
+        $this->oidcClient->method('exchangeCode')->willReturn([
+            'access_token' => 'access-123',
+            'id_token' => $this->buildIdToken(['nonce' => $nonce]),
+        ]);
+
+        // Then
+        $this->expectException(AuthenticationException::class);
+        $this->expectExceptionMessage('The ID token is not encrypted, and this firewall requires it to be.');
+
+        // When
+        $authenticator = $this->createAuthenticator(['enforce_encryption' => true], jweDecrypter: self::createJweDecrypter());
+        $authenticator->authenticate($this->createCallbackRequest($state, $nonce));
+    }
+
+    public function testAuthenticateRefusesAnIdTokenItCannotOpen()
+    {
+        // Given
+        $nonce = bin2hex(random_bytes(16));
+        $state = bin2hex(random_bytes(16));
+        $this->oidcClient->method('exchangeCode')->willReturn([
+            'access_token' => 'access-123',
+            'id_token' => 'not.a.jwe.at.all',
+        ]);
+
+        // Then
+        $this->expectException(AuthenticationException::class);
+        $this->expectExceptionMessage('The ID token could not be decrypted.');
+
+        // When
+        $authenticator = $this->createAuthenticator(jweDecrypter: self::createJweDecrypter());
+        $authenticator->authenticate($this->createCallbackRequest($state, $nonce));
+    }
+
+    private static function createJweDecrypter(): OidcJweDecrypter
+    {
+        return OidcJweDecrypter::fromAlgorithmNames(new JWKSet([new JWK(self::DECRYPTION_JWK)]), ['ECDH-ES', 'A256GCM']);
+    }
+
+    /**
+     * @param array<string, string> $header
+     */
+    private static function encrypt(string $payload, array $header = []): string
+    {
+        $jwe = (new JWEBuilder(new AlgorithmManager([new ECDHES(), new A256GCM()])))
+            ->withPayload($payload)
+            ->withSharedProtectedHeader($header + ['alg' => 'ECDH-ES', 'enc' => 'A256GCM'])
+            ->addRecipient((new JWK(self::DECRYPTION_JWK))->toPublic())
+            ->build();
+
+        return (new JweCompactSerializer())->serialize($jwe, 0);
+    }
+
     private function buildIdToken(array $extraClaims = []): string
     {
         return $this->buildIdTokenFromClaims($this->buildIdTokenClaims($extraClaims));
@@ -2188,7 +2304,7 @@ class OidcLoginAuthenticatorTest extends TestCase
         return $request;
     }
 
-    private function createAuthenticator(array $options = [], ?UserProviderInterface $userProvider = null, array $authorizationParams = [], ?OidcSignatureVerifier $signatureVerifier = null, ?ClockInterface $clock = null, ?EventDispatcherInterface $eventDispatcher = null, ?DpopProofFactory $dpopProofFactory = null): OidcLoginAuthenticator
+    private function createAuthenticator(array $options = [], ?UserProviderInterface $userProvider = null, array $authorizationParams = [], ?OidcSignatureVerifier $signatureVerifier = null, ?ClockInterface $clock = null, ?EventDispatcherInterface $eventDispatcher = null, ?DpopProofFactory $dpopProofFactory = null, ?OidcJweDecrypter $jweDecrypter = null): OidcLoginAuthenticator
     {
         return new OidcLoginAuthenticator(
             new HttpUtils(),
@@ -2205,6 +2321,7 @@ class OidcLoginAuthenticatorTest extends TestCase
             $clock,
             $eventDispatcher,
             $dpopProofFactory,
+            $jweDecrypter,
         );
     }
 }

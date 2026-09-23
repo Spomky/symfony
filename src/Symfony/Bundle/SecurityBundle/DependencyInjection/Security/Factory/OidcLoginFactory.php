@@ -232,6 +232,27 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
                     ->end()
                 ->end()
             ->end()
+            ->arrayNode('encryption')
+                ->info('Opens the documents the provider writes for this client and nobody else, the ID token of OIDC Core 1.0, Section 3.1.3.7 and the UserInfo answer of Section 5.3.2. A provider encrypts them for a key the client gave it when it registered "id_token_encrypted_response_alg" or "userinfo_encrypted_response_alg", so what is configured here is the private half of that key, and only configure it for a provider that was given the public half.')
+                ->example(['keyset' => '%env(OIDC_DECRYPTION_KEYSET)%', 'algorithms' => ['RSA-OAEP-256', 'A256GCM']])
+                ->children()
+                    ->scalarNode('keyset')
+                        ->isRequired()
+                        ->cannotBeEmpty()
+                        ->info('JSON-encoded JWKSet of the private keys the documents are addressed to. A set rather than a single key, so that a key can be rotated while the provider still writes to the previous one.')
+                    ->end()
+                    ->arrayNode('algorithms', 'algorithm')
+                        ->info('The key management and content encryption algorithms accepted, at least one of each, which must be the ones registered at the provider. All asymmetric on the key management side: a document is addressed to the published key, never derived from the client secret.')
+                        ->isRequired()
+                        ->requiresAtLeastOneElement()
+                        ->scalarPrototype()->cannotBeEmpty()->end()
+                    ->end()
+                    ->booleanNode('enforce')
+                        ->defaultFalse()
+                        ->info('When enabled, a document that arrives in the clear is refused. A provider that stops encrypting is then a failure rather than claims travelling unprotected, which is what a client that registered an encryption asked for; leave it off while a provider is being migrated.')
+                    ->end()
+                ->end()
+            ->end()
             ->arrayNode('scope')
                 ->beforeNormalization()->castToArray()->end()
                 ->scalarPrototype()->end()
@@ -588,6 +609,18 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
         ;
         $container->registerAliasForArgument($oidcClientId, OidcClientInterface::class, $firewallName.'.oidc_client', $firewallName);
 
+        $jweDecrypter = null;
+        if (isset($config['encryption'])) {
+            $jweDecrypterId = 'security.authenticator.oidc_login.jwe_decrypter.'.$firewallName;
+            $container
+                ->setDefinition($jweDecrypterId, new ChildDefinition('security.authenticator.oidc_login.jwe_decrypter'))
+                ->replaceArgument(0, (new ChildDefinition('security.authenticator.oidc_login.jwe_decrypter.keyset'))->replaceArgument(0, $config['encryption']['keyset']))
+                ->replaceArgument(1, $config['encryption']['algorithms'])
+                ->replaceArgument(3, $config['allowed_time_drift'])
+            ;
+            $jweDecrypter = new Reference($jweDecrypterId);
+        }
+
         $signatureVerifier = null;
         if ($config['id_token_signature']['required']) {
             $signatureVerifierId = 'security.authenticator.oidc_login.signature_verifier.'.$firewallName;
@@ -622,6 +655,7 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
         $options['user_identifier_claim'] = $config['user_identifier_claim'];
         $options['pkce_enabled'] = $config['pkce']['enabled'];
         $options['pkce_method'] = $config['pkce']['method'];
+        $options['enforce_encryption'] = $config['encryption']['enforce'] ?? false;
         if (isset($config['max_age'])) {
             $options['max_age'] = $config['max_age'];
         }
@@ -640,6 +674,7 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
             ->replaceArgument(10, $signatureVerifier)
             ->replaceArgument(12, new Reference('security.event_dispatcher.'.$firewallName))
             ->replaceArgument(13, $dpopProofFactory)
+            ->replaceArgument(14, $jweDecrypter)
         ;
 
         if ($config['enable_end_session']) {

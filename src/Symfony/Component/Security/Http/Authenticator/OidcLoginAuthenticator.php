@@ -35,6 +35,7 @@ use Symfony\Component\Security\Http\Event\OidcAuthorizationRequestEvent;
 use Symfony\Component\Security\Http\HttpUtils;
 use Symfony\Component\Security\Http\OAuth2\Dpop\DpopProofFactory;
 use Symfony\Component\Security\Http\Oidc\OidcDiscovery;
+use Symfony\Component\Security\Http\Oidc\OidcJweDecrypter;
 use Symfony\Component\Security\Http\SecurityRequestAttributes;
 use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 
@@ -87,6 +88,7 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
         private readonly ?ClockInterface $clock = null,
         private readonly ?EventDispatcherInterface $eventDispatcher = null,
         private readonly ?DpopProofFactory $dpopProofFactory = null,
+        private readonly ?OidcJweDecrypter $jweDecrypter = null,
     ) {
         $this->options = array_merge([
             'check_path' => '/oidc/callback',
@@ -96,6 +98,7 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
             'pkce_method' => 'S256',
             'user_data_source' => 'userinfo',
             'user_identifier_claim' => 'sub',
+            'enforce_encryption' => false,
         ], $options);
 
         if (!\in_array($this->options['pkce_method'], ['S256', 'plain'], true)) {
@@ -334,12 +337,14 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
 
         $tokenData = $this->exchangeAuthorizationCode($redirectUri, $code, $codeVerifier);
 
+        $idToken = $this->decryptIfEncrypted($tokenData['id_token']);
+
         // the signature is verified before the claims are read, so that a token the
         // provider did not issue never reaches the claim validation at all
         if (null !== $this->signatureVerifier) {
-            $idTokenClaims = $this->signatureVerifier->verify($tokenData['id_token']);
+            $idTokenClaims = $this->signatureVerifier->verify($idToken);
         } else {
-            $idTokenClaims = $this->idToken->decode($tokenData['id_token']);
+            $idTokenClaims = $this->idToken->decode($idToken);
         }
 
         $this->idToken->validateClaims(
@@ -499,6 +504,40 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
         }
 
         return $tokenData;
+    }
+
+    /**
+     * Opens an ID token the provider encrypted for this client, and leaves any other alone.
+     *
+     * A provider encrypts when the client registered "id_token_encrypted_response_alg", so a
+     * token that arrives in the clear is either a provider that stopped doing it or a client
+     * configured for one that never did. Which of the two it is, only the deployment knows,
+     * hence the "enforce" option: the claims are not less trustworthy in the clear, the
+     * signature being verified either way, they simply travelled where they were not meant
+     * to be read.
+     *
+     * @throws AuthenticationException If the token is encrypted and cannot be opened, or arrives
+     *                                 in the clear where the firewall enforces an encryption
+     */
+    private function decryptIfEncrypted(string $idToken): string
+    {
+        if (null === $this->jweDecrypter) {
+            return $idToken;
+        }
+
+        if (!OidcJweDecrypter::isJwe($idToken)) {
+            if ($this->options['enforce_encryption']) {
+                throw new AuthenticationException('The ID token is not encrypted, and this firewall requires it to be.');
+            }
+
+            return $idToken;
+        }
+
+        try {
+            return $this->jweDecrypter->decrypt($idToken);
+        } catch (\InvalidArgumentException|\RuntimeException $e) {
+            throw new AuthenticationException('The ID token could not be decrypted.', previous: $e);
+        }
     }
 
     /**

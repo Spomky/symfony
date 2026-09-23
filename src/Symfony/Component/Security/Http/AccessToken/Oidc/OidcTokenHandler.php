@@ -15,10 +15,6 @@ use Jose\Component\Checker;
 use Jose\Component\Checker\ClaimCheckerManager;
 use Jose\Component\Core\AlgorithmManager;
 use Jose\Component\Core\JWKSet;
-use Jose\Component\Encryption\JWEDecrypter;
-use Jose\Component\Encryption\JWETokenSupport;
-use Jose\Component\Encryption\Serializer\CompactSerializer as JweCompactSerializer;
-use Jose\Component\Encryption\Serializer\JWESerializerManager;
 use Jose\Component\Signature\JWSTokenSupport;
 use Jose\Component\Signature\JWSVerifier;
 use Jose\Component\Signature\Serializer\CompactSerializer as JwsCompactSerializer;
@@ -33,6 +29,7 @@ use Symfony\Component\Security\Http\Authenticator\FallbackUserLoader;
 use Symfony\Component\Security\Http\Authenticator\Oidc\OidcJwks;
 use Symfony\Component\Security\Http\Authenticator\Passport\Badge\UserBadge;
 use Symfony\Component\Security\Http\Oidc\OidcDiscovery;
+use Symfony\Component\Security\Http\Oidc\OidcJweDecrypter;
 use Symfony\Contracts\Cache\CacheInterface;
 use Symfony\Contracts\Cache\ItemInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
@@ -385,40 +382,8 @@ final class OidcTokenHandler implements AccessTokenHandlerInterface, ResetInterf
             return $accessToken;
         }
 
-        $clock = $this->getClock();
-        $jweHeaderChecker = new Checker\HeaderCheckerManager(
-            [
-                new Checker\AlgorithmChecker($this->decryptionAlgorithms->list()),
-                new Checker\CallableChecker('enc', fn ($value) => \in_array($value, $this->decryptionAlgorithms->list())),
-                new Checker\CallableChecker('cty', static fn ($value) => 'JWT' === $value),
-                new Checker\IssuedAtChecker(clock: $clock, allowedTimeDrift: $this->allowedTimeDrift, protectedHeaderOnly: true),
-                new Checker\NotBeforeChecker(clock: $clock, allowedTimeDrift: $this->allowedTimeDrift, protectedHeaderOnly: true),
-                new Checker\ExpirationTimeChecker(clock: $clock, allowedTimeDrift: $this->allowedTimeDrift, protectedHeaderOnly: true),
-            ],
-            [new JWETokenSupport()]
-        );
-        $jweDecrypter = new JWEDecrypter($this->decryptionAlgorithms, null);
-        $serializerManager = new JWESerializerManager([new JweCompactSerializer()]);
         try {
-            $jwe = $serializerManager->unserialize($accessToken);
-            $jweHeaderChecker->check($jwe, 0);
-            if (method_exists($jweDecrypter, 'decrypt')) { // web-token/jwt-library >= 4.3
-                $result = $jweDecrypter->decrypt($jwe, $this->decryptionKeyset, 0);
-                $jwe = $result->getJwe();
-                $result = $result->isDecrypted();
-            } else {
-                $result = $jweDecrypter->decryptUsingKeySet($jwe, $this->decryptionKeyset, 0);
-            }
-            if (!$result) {
-                throw new \RuntimeException('The JWE could not be decrypted.');
-            }
-
-            $payload = $jwe->getPayload();
-            if (null === $payload) {
-                throw new \RuntimeException('The JWE payload is empty.');
-            }
-
-            return $payload;
+            return (new OidcJweDecrypter($this->decryptionKeyset, $this->decryptionAlgorithms, $this->getClock(), $this->allowedTimeDrift))->decrypt($accessToken);
         } catch (\InvalidArgumentException|\RuntimeException $e) {
             if ($this->enforceEncryption) {
                 $this->logger?->debug('An error occurred while decrypting the token.', [
