@@ -19,6 +19,7 @@ use Symfony\Component\Security\Http\OAuth2\AccessTokenType\DpopTokenType;
 use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\ClientAuthenticationInterface;
 use Symfony\Component\Security\Http\OAuth2\Dpop\DpopProofFactory;
 use Symfony\Component\Security\Http\Oidc\OidcDiscovery;
+use Symfony\Component\Security\Http\Oidc\OidcJweDecrypter;
 use Symfony\Contracts\HttpClient\Exception\ExceptionInterface as HttpClientExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 use Symfony\Contracts\HttpClient\ResponseInterface;
@@ -64,6 +65,9 @@ final class OidcClient implements OidcClientInterface
         private readonly ClientAuthenticationInterface $clientAuthentication,
         private readonly array $certificateOptions = [],
         ?DpopProofFactory $dpopProofFactory = null,
+        private readonly ?OidcJweDecrypter $jweDecrypter = null,
+        private readonly ?OidcSignatureVerifier $signatureVerifier = null,
+        private readonly bool $enforceEncryption = false,
     ) {
         $this->accessTokenType = null === $dpopProofFactory ? new BearerTokenType() : new DpopTokenType($dpopProofFactory);
     }
@@ -158,14 +162,100 @@ final class OidcClient implements OidcClientInterface
         $userInfoEndpoint = $this->endpoint('userinfo_endpoint');
 
         try {
-            return $this->send($userInfoEndpoint, fn (): ResponseInterface => $this->httpClient->request(
+            $response = $this->send($userInfoEndpoint, fn (): ResponseInterface => $this->httpClient->request(
                 'GET',
                 $userInfoEndpoint,
                 $this->certificateOptions + $this->accessTokenType->presentToken($accessToken, 'GET', $userInfoEndpoint, ['max_redirects' => 0]),
-            ))->toArray();
+            ));
+
+            // OIDC Core 1.0, Section 5.3.2: the answer is the JSON every client gets, or the
+            // "application/jwt" a client that registered a signature or an encryption gets
+            $contentType = strtolower($response->getHeaders()['content-type'][0] ?? '');
+            if (!str_contains($contentType, 'application/jwt')) {
+                $claims = $response->toArray();
+
+                if ($this->enforceEncryption) {
+                    throw new AuthenticationException('The UserInfo answer is not encrypted, and this firewall requires it to be.');
+                }
+
+                return $claims;
+            }
+
+            $document = $response->getContent();
         } catch (HttpClientExceptionInterface $e) {
             throw new AuthenticationException(\sprintf('The OIDC userinfo endpoint request failed: "%s"', $e->getMessage()), previous: $e);
         }
+
+        return $this->readUserInfoDocument($document);
+    }
+
+    /**
+     * Reads what the UserInfo endpoint served as "application/jwt".
+     *
+     * A provider signs before it encrypts (OIDC Core 1.0, Section 16.14), so what a JWE holds
+     * is either a JWS to verify or the JSON itself, a client being free to register an
+     * encryption without a signature. What each layer is does not have to be announced to be
+     * known: a JWE has five parts where a JWS has three.
+     *
+     * @return array<string, mixed>
+     *
+     * @throws AuthenticationException If the answer cannot be opened, verified or read
+     */
+    private function readUserInfoDocument(string $document): array
+    {
+        if (OidcJweDecrypter::isJwe($document)) {
+            if (null === $this->jweDecrypter) {
+                throw new AuthenticationException('The UserInfo answer is encrypted and this firewall is configured with no decryption key.');
+            }
+
+            try {
+                $document = $this->jweDecrypter->decrypt($document);
+            } catch (\InvalidArgumentException|\RuntimeException $e) {
+                throw new AuthenticationException('The UserInfo answer could not be decrypted.', previous: $e);
+            }
+        } elseif ($this->enforceEncryption) {
+            throw new AuthenticationException('The UserInfo answer is not encrypted, and this firewall requires it to be.');
+        }
+
+        if (2 !== substr_count($document, '.')) {
+            return self::decodeClaims($document);
+        }
+
+        // the signature is checked by what checks the one of the ID token, against the same
+        // published keys; a firewall that turned that check off reads this document the same
+        // way it reads an ID token, which is the one place that decision is made
+        if (null === $this->signatureVerifier) {
+            return self::decodeClaims(self::decodeSegment(explode('.', $document)[1]));
+        }
+
+        try {
+            return $this->signatureVerifier->verify($document);
+        } catch (AuthenticationException $e) {
+            throw new AuthenticationException('The signature of the UserInfo answer could not be verified.', previous: $e);
+        }
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private static function decodeClaims(string $json): array
+    {
+        try {
+            $claims = json_decode($json, true, flags: \JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            throw new AuthenticationException('The UserInfo answer does not carry JSON.', previous: $e);
+        }
+
+        if (!\is_array($claims)) {
+            throw new AuthenticationException('The UserInfo answer does not carry a JSON object.');
+        }
+
+        return $claims;
+    }
+
+    private static function decodeSegment(string $segment): string
+    {
+        return base64_decode(strtr($segment, '-_', '+/').str_repeat('=', 3 - (3 + \strlen($segment)) % 4)) ?: '';
     }
 
     /**

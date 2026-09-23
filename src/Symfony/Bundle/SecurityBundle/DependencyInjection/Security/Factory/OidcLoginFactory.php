@@ -596,19 +596,6 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
             $dpopProofFactory = new Reference($dpopProofFactoryId);
         }
 
-        $oidcClientId = 'security.authenticator.oidc_login.client.'.$firewallName;
-        $container
-            ->setDefinition($oidcClientId, new ChildDefinition('security.authenticator.oidc_login.client'))
-            ->setLazy(true)
-            ->replaceArgument(0, $httpClient)
-            ->replaceArgument(1, new Reference($discoveryId))
-            ->replaceArgument(2, $config['client_id'])
-            ->replaceArgument(3, new Reference($this->createClientAuthentication($container, $firewallName, $config['client_authentication'], new Reference($discoveryId))))
-            ->replaceArgument(4, $certificateOptions)
-            ->replaceArgument(5, $dpopProofFactory)
-        ;
-        $container->registerAliasForArgument($oidcClientId, OidcClientInterface::class, $firewallName.'.oidc_client', $firewallName);
-
         $jweDecrypter = null;
         if (isset($config['encryption'])) {
             $jweDecrypterId = 'security.authenticator.oidc_login.jwe_decrypter.'.$firewallName;
@@ -635,6 +622,22 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
             ;
             $signatureVerifier = new Reference($signatureVerifierId);
         }
+
+        $oidcClientId = 'security.authenticator.oidc_login.client.'.$firewallName;
+        $container
+            ->setDefinition($oidcClientId, new ChildDefinition('security.authenticator.oidc_login.client'))
+            ->setLazy(true)
+            ->replaceArgument(0, $httpClient)
+            ->replaceArgument(1, new Reference($discoveryId))
+            ->replaceArgument(2, $config['client_id'])
+            ->replaceArgument(3, new Reference($this->createClientAuthentication($container, $firewallName, $config['client_authentication'], new Reference($discoveryId))))
+            ->replaceArgument(4, $certificateOptions)
+            ->replaceArgument(5, $dpopProofFactory)
+            ->replaceArgument(6, $jweDecrypter)
+            ->replaceArgument(7, $signatureVerifier)
+            ->replaceArgument(8, $config['encryption']['enforce'] ?? false)
+        ;
+        $container->registerAliasForArgument($oidcClientId, OidcClientInterface::class, $firewallName.'.oidc_client', $firewallName);
 
         $container
             ->setDefinition('security.authenticator.oidc_login.token_refresher.'.$firewallName, new ChildDefinition('security.authenticator.oidc_login.token_refresher'))

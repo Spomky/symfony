@@ -5,6 +5,7 @@ CHANGELOG
 ---
 
  * Deprecate denying access to a request that matches an `access_control` rule requiring only `PUBLIC_ACCESS`, such requests will always be granted in 9.0
+ * Read a UserInfo answer served as `application/jwt` in `OidcClient`, signed, encrypted, or both (OIDC Core 1.0, Section 5.3.2)
  * Add `OidcJweDecrypter`, opening a document an OIDC provider encrypted for one reader; `OidcLoginAuthenticator` opens an encrypted ID token with it, and `OidcTokenHandler` reads its access tokens through it
 
 8.2

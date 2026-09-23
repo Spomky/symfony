@@ -11,7 +11,16 @@
 
 namespace Symfony\Component\Security\Http\Tests\Authenticator\Oidc;
 
+use Jose\Component\Core\AlgorithmManager;
 use Jose\Component\Core\JWK;
+use Jose\Component\Core\JWKSet;
+use Jose\Component\Encryption\Algorithm\ContentEncryption\A256GCM;
+use Jose\Component\Encryption\Algorithm\KeyEncryption\ECDHES;
+use Jose\Component\Encryption\JWEBuilder;
+use Jose\Component\Encryption\Serializer\CompactSerializer as JweCompactSerializer;
+use Jose\Component\Signature\Algorithm\ES256;
+use Jose\Component\Signature\JWSBuilder;
+use Jose\Component\Signature\Serializer\CompactSerializer as JwsCompactSerializer;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -24,6 +33,7 @@ use Symfony\Component\HttpClient\Response\MockResponse;
 use Symfony\Component\HttpClient\ScopingHttpClient;
 use Symfony\Component\Security\Core\Exception\AuthenticationException;
 use Symfony\Component\Security\Http\Authenticator\Oidc\OidcClient;
+use Symfony\Component\Security\Http\Authenticator\Oidc\OidcSignatureVerifier;
 use Symfony\Component\Security\Http\Exception\OidcInvalidGrantException;
 use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\ClientAuthenticationInterface;
 use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\ClientSecretJwt;
@@ -33,6 +43,7 @@ use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\SelfSignedTlsCli
 use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\TlsClientAuth;
 use Symfony\Component\Security\Http\OAuth2\Dpop\DpopProofFactory;
 use Symfony\Component\Security\Http\Oidc\OidcDiscovery;
+use Symfony\Component\Security\Http\Oidc\OidcJweDecrypter;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 use Symfony\Contracts\HttpClient\ResponseInterface;
 
@@ -1020,6 +1031,204 @@ class OidcClientTest extends TestCase
         $payload = explode('.', $proof)[1];
 
         return json_decode(base64_decode(strtr($payload, '-_', '+/').str_repeat('=', 3 - (3 + \strlen($payload)) % 4)), true, flags: \JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * OIDC Core 1.0, Section 5.3.2: a client that registered a signature or an encryption is
+     * served "application/jwt" where every other client gets the JSON.
+     */
+    public function testUserInfoReadsAJsonAnswerAsItAlwaysDid()
+    {
+        // Given
+        $client = $this->createUserInfoClient(new JsonMockResponse(['sub' => 'user-42']));
+
+        // When
+        $claims = $client->fetchUserInfo('access-123');
+
+        // Then
+        $this->assertSame(['sub' => 'user-42'], $claims);
+    }
+
+    public function testUserInfoReadsASignedAnswer()
+    {
+        // Given
+        $client = $this->createUserInfoClient(self::jwtResponse(self::sign('{"sub":"user-42"}')), signatureVerifier: $this->createSignatureVerifier());
+
+        // When
+        $claims = $client->fetchUserInfo('access-123');
+
+        // Then
+        $this->assertSame(['sub' => 'user-42'], $claims);
+    }
+
+    /**
+     * A firewall that verifies no ID token signature does not verify this one either: the
+     * decision is made in one place.
+     */
+    public function testUserInfoReadsASignedAnswerWithoutVerifyingItWhenTheFirewallVerifiesNothing()
+    {
+        // Given
+        $payload = rtrim(strtr(base64_encode('{"sub":"user-42"}'), '+/', '-_'), '=');
+        $client = $this->createUserInfoClient(self::jwtResponse('header.'.$payload.'.signature'));
+
+        // When
+        $claims = $client->fetchUserInfo('access-123');
+
+        // Then
+        $this->assertSame(['sub' => 'user-42'], $claims);
+    }
+
+    public function testUserInfoRefusesASignatureItCannotVerify()
+    {
+        // Given
+        $client = $this->createUserInfoClient(self::jwtResponse('header.payload.signature'), signatureVerifier: $this->createSignatureVerifier());
+
+        // Then
+        $this->expectException(AuthenticationException::class);
+        $this->expectExceptionMessage('The signature of the UserInfo answer could not be verified.');
+
+        // When
+        $client->fetchUserInfo('access-123');
+    }
+
+    public function testUserInfoOpensAnEncryptedAnswerAndVerifiesWhatItHolds()
+    {
+        // Given
+        $client = $this->createUserInfoClient(
+            self::jwtResponse(self::encrypt(self::sign('{"sub":"user-42"}'), ['cty' => 'JWT'])),
+            self::createJweDecrypter(),
+            $this->createSignatureVerifier(),
+        );
+
+        // When
+        $claims = $client->fetchUserInfo('access-123');
+
+        // Then
+        $this->assertSame(['sub' => 'user-42'], $claims);
+    }
+
+    /**
+     * A client may register an encryption without a signature, and the JWE then holds the JSON.
+     */
+    public function testUserInfoReadsAnEncryptedAnswerThatIsNotSigned()
+    {
+        // Given
+        $client = $this->createUserInfoClient(self::jwtResponse(self::encrypt('{"sub":"user-42"}')), self::createJweDecrypter());
+
+        // When
+        $claims = $client->fetchUserInfo('access-123');
+
+        // Then
+        $this->assertSame(['sub' => 'user-42'], $claims);
+    }
+
+    public function testUserInfoRefusesAnEncryptedAnswerWithNoKeyToOpenItWith()
+    {
+        // Given
+        $client = $this->createUserInfoClient(self::jwtResponse(self::encrypt('{"sub":"user-42"}')));
+
+        // Then
+        $this->expectException(AuthenticationException::class);
+        $this->expectExceptionMessage('The UserInfo answer is encrypted and this firewall is configured with no decryption key.');
+
+        // When
+        $client->fetchUserInfo('access-123');
+    }
+
+    public function testUserInfoRefusesAnAnswerInTheClearWhenAnEncryptionIsEnforced()
+    {
+        // Given
+        $client = $this->createUserInfoClient(new JsonMockResponse(['sub' => 'user-42']), self::createJweDecrypter(), enforceEncryption: true);
+
+        // Then
+        $this->expectException(AuthenticationException::class);
+        $this->expectExceptionMessage('The UserInfo answer is not encrypted, and this firewall requires it to be.');
+
+        // When
+        $client->fetchUserInfo('access-123');
+    }
+
+    public function testUserInfoRefusesAnAnswerThatCarriesNoJson()
+    {
+        // Given
+        $client = $this->createUserInfoClient(self::jwtResponse(self::encrypt('not json at all')), self::createJweDecrypter());
+
+        // Then
+        $this->expectException(AuthenticationException::class);
+        $this->expectExceptionMessage('The UserInfo answer does not carry JSON.');
+
+        // When
+        $client->fetchUserInfo('access-123');
+    }
+
+    private const JWK = [
+        'kty' => 'EC',
+        'crv' => 'P-256',
+        'x' => '0QEAsI1wGI-dmYatdUZoWSRWggLEpyzopuhwk-YUnA4',
+        'y' => 'KYl-qyZ26HobuYwlQh-r0iHX61thfP82qqEku7i0woo',
+        'd' => 'iA_TV2zvftni_9aFAQwFO_9aypfJFCSpcCyevDvz220',
+    ];
+
+    private static function createJweDecrypter(): OidcJweDecrypter
+    {
+        return OidcJweDecrypter::fromAlgorithmNames(new JWKSet([new JWK(self::JWK)]), ['ECDH-ES', 'A256GCM']);
+    }
+
+    private function createSignatureVerifier(): OidcSignatureVerifier
+    {
+        return new OidcSignatureVerifier(
+            $this->createDiscovery([
+                'issuer' => 'https://provider.example.com',
+                'jwks_uri' => 'https://provider.example.com/jwks',
+            ]),
+            new ArrayAdapter(),
+            new MockHttpClient(new JsonMockResponse(['keys' => [['kty' => 'EC', 'crv' => 'P-256', 'x' => self::JWK['x'], 'y' => self::JWK['y'], 'use' => 'sig', 'alg' => 'ES256']]])),
+            ['ES256'],
+        );
+    }
+
+    private static function sign(string $payload): string
+    {
+        $jws = (new JWSBuilder(new AlgorithmManager([new ES256()])))
+            ->withPayload($payload)
+            ->addSignature(new JWK(self::JWK), ['alg' => 'ES256'])
+            ->build();
+
+        return (new JwsCompactSerializer())->serialize($jws, 0);
+    }
+
+    /**
+     * @param array<string, string> $header
+     */
+    private static function encrypt(string $payload, array $header = []): string
+    {
+        $jwe = (new JWEBuilder(new AlgorithmManager([new ECDHES(), new A256GCM()])))
+            ->withPayload($payload)
+            ->withSharedProtectedHeader($header + ['alg' => 'ECDH-ES', 'enc' => 'A256GCM'])
+            ->addRecipient((new JWK(self::JWK))->toPublic())
+            ->build();
+
+        return (new JweCompactSerializer())->serialize($jwe, 0);
+    }
+
+    private function createUserInfoClient(MockResponse $response, ?OidcJweDecrypter $jweDecrypter = null, ?OidcSignatureVerifier $signatureVerifier = null, bool $enforceEncryption = false): OidcClient
+    {
+        return new OidcClient(
+            new MockHttpClient($response),
+            $this->discovery,
+            'client-id',
+            new ClientSecretPost('test-client-secret'),
+            [],
+            null,
+            $jweDecrypter,
+            $signatureVerifier,
+            $enforceEncryption,
+        );
+    }
+
+    private static function jwtResponse(string $body): MockResponse
+    {
+        return new MockResponse($body, ['response_headers' => ['Content-Type' => 'application/jwt']]);
     }
 
     /**
