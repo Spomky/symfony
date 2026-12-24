@@ -15,7 +15,9 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Security\OAuth\Exception\ExceptionInterface;
 use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException;
+use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
 use Symfony\Component\Security\OAuth\Exception\LogicException;
+use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
 
 class ExceptionTest extends TestCase
 {
@@ -33,5 +35,27 @@ class ExceptionTest extends TestCase
     {
         yield [InvalidArgumentException::class, \InvalidArgumentException::class];
         yield [LogicException::class, \LogicException::class];
+        yield [InvalidTokenResponseException::class, \RuntimeException::class];
+        yield [TokenRequestException::class, \RuntimeException::class];
+    }
+
+    public function testATokenRequestExceptionCarriesTheErrorOfTheServer()
+    {
+        $previous = new \RuntimeException('previous');
+        $exception = new TokenRequestException('message', 'invalid_grant', 'The assertion expired.', $previous);
+
+        $this->assertSame('message', $exception->getMessage());
+        $this->assertSame('invalid_grant', $exception->getError());
+        $this->assertSame('The assertion expired.', $exception->getErrorDescription());
+        $this->assertSame($previous, $exception->getPrevious());
+    }
+
+    public function testATokenRequestExceptionCarriesNoErrorByDefault()
+    {
+        $exception = new TokenRequestException('message');
+
+        $this->assertNull($exception->getError());
+        $this->assertNull($exception->getErrorDescription());
+        $this->assertNull($exception->getPrevious());
     }
 }

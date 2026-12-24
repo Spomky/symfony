@@ -1,7 +1,7 @@
 Security Component - OAuth
 ==========================
 
-The Security OAuth component provides the client side of OAuth 2.0: how a client authenticates at the token endpoint, and DPoP proofs.
+The Security OAuth component provides the client side of OAuth 2.0: client authentication, access token types, DPoP proofs, and token requests with the client credentials and JWT bearer grants.
 
 Resources
 ---------

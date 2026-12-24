@@ -13,12 +13,14 @@ namespace Symfony\Component\Security\Http\Authenticator\Oidc;
 
 use Symfony\Component\Security\Core\Exception\AuthenticationException;
 use Symfony\Component\Security\Http\Exception\OidcInvalidGrantException;
-use Symfony\Component\Security\Http\OAuth2\AccessTokenType\AccessTokenTypeInterface;
-use Symfony\Component\Security\Http\OAuth2\AccessTokenType\BearerTokenType;
-use Symfony\Component\Security\Http\OAuth2\AccessTokenType\DpopTokenType;
 use Symfony\Component\Security\Http\Oidc\OidcDiscovery;
+use Symfony\Component\Security\OAuth\AccessTokenType\AccessTokenTypeInterface;
+use Symfony\Component\Security\OAuth\AccessTokenType\BearerTokenType;
+use Symfony\Component\Security\OAuth\AccessTokenType\DpopTokenType;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientAuthenticationInterface;
 use Symfony\Component\Security\OAuth\Dpop\DpopProofFactory;
+use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
+use Symfony\Component\Security\OAuth\TokenEndpoint;
 use Symfony\Contracts\HttpClient\Exception\ExceptionInterface as HttpClientExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 use Symfony\Contracts\HttpClient\ResponseInterface;
@@ -74,27 +76,18 @@ final class OidcClient implements OidcClientInterface
     }
 
     /**
-     * The client is authenticated again on each attempt: a client assertion carries a "jti" a
-     * provider remembers (RFC 7523, Section 3), so sending the same one twice is a replay.
+     * The token endpoint makes the request, which authenticates the client again on each attempt:
+     * a client assertion carries a "jti" a provider remembers (RFC 7523, Section 3), so sending the
+     * same one twice is a replay. The client authentication is told the token endpoint whatever is
+     * requested: an assertion names the audience its registration says, not the endpoint being called.
      */
     public function request(string $endpoint, array $body = [], array $options = []): ResponseInterface
     {
         $url = $this->endpoint($endpoint);
-        // the client authentication is told the token endpoint whatever is requested: an
-        // assertion names the audience its registration says, not the endpoint being called
         $tokenEndpoint = self::TOKEN_ENDPOINT === $endpoint ? $url : $this->endpoint(self::TOKEN_ENDPOINT);
 
-        return $this->send($url, function () use ($endpoint, $url, $tokenEndpoint, $body, $options): ResponseInterface {
-            $options['body'] = ['client_id' => $this->clientId] + $body;
-            $options = $this->clientAuthentication->authenticate($this->clientId, $tokenEndpoint, $options);
-            $options['max_redirects'] = 0;
-
-            if (\in_array($endpoint, self::PROOF_ENDPOINTS, true)) {
-                $options = $this->accessTokenType->prepareTokenRequest($url, $options);
-            }
-
-            return $this->httpClient->request('POST', $url, $this->certificateOptions + $options);
-        });
+        return (new TokenEndpoint($this->httpClient, $tokenEndpoint, $this->clientId, $this->clientAuthentication, $this->accessTokenType, $this->certificateOptions))
+            ->request($body, $options, $url, \in_array($endpoint, self::PROOF_ENDPOINTS, true));
     }
 
     public function exchangeCode(string $code, string $redirectUri, ?string $codeVerifier = null): array
@@ -115,11 +108,16 @@ final class OidcClient implements OidcClientInterface
             throw new AuthenticationException(\sprintf('The OIDC token endpoint request failed: "%s"', $e->getMessage()), previous: $e);
         }
 
-        $this->accessTokenType->checkTokenResponse($tokenResponse);
+        $this->checkTokenResponse($tokenResponse);
 
         return $tokenResponse;
     }
 
+    /**
+     * RFC 6749, Section 5.2: "invalid_grant" is the one error saying the refresh token itself
+     * is gone, where every other failure only means the request may be tried again. The status
+     * code is checked first so that a provider error page is never parsed as a token response.
+     */
     public function refreshToken(#[\SensitiveParameter] string $refreshToken, array $scopes = []): array
     {
         $body = [
@@ -134,10 +132,6 @@ final class OidcClient implements OidcClientInterface
         try {
             $response = $this->request(self::TOKEN_ENDPOINT, $body);
 
-            // RFC 6749, Section 5.2: "invalid_grant" is the one error saying the refresh
-            // token itself is gone, where every other failure only means the request may
-            // be tried again; the status code is checked first so that a provider error
-            // page is never parsed as a token response
             $statusCode = $response->getStatusCode();
             if (400 <= $statusCode && $statusCode < 500 && 'invalid_grant' === ($response->toArray(false)['error'] ?? null)) {
                 throw new OidcInvalidGrantException('The OIDC provider rejected the refresh token: it expired, it was revoked, or it was issued to another client.');
@@ -148,7 +142,7 @@ final class OidcClient implements OidcClientInterface
             throw new AuthenticationException(\sprintf('The OIDC token endpoint request failed: "%s"', $e->getMessage()), previous: $e);
         }
 
-        $this->accessTokenType->checkTokenResponse($tokenResponse);
+        $this->checkTokenResponse($tokenResponse);
 
         return $tokenResponse;
     }
@@ -165,6 +159,20 @@ final class OidcClient implements OidcClientInterface
             ))->toArray();
         } catch (HttpClientExceptionInterface $e) {
             throw new AuthenticationException(\sprintf('The OIDC userinfo endpoint request failed: "%s"', $e->getMessage()), previous: $e);
+        }
+    }
+
+    /**
+     * Reports a token response the access token type refuses as an authentication failure.
+     *
+     * @param array<string, mixed> $tokenResponse
+     */
+    private function checkTokenResponse(array $tokenResponse): void
+    {
+        try {
+            $this->accessTokenType->checkTokenResponse($tokenResponse);
+        } catch (InvalidTokenResponseException $e) {
+            throw new AuthenticationException($e->getMessage(), previous: $e);
         }
     }
 

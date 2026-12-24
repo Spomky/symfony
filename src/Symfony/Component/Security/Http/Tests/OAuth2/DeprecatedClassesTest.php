@@ -16,6 +16,9 @@ use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Security\OAuth\AccessTokenType\AccessTokenTypeInterface;
+use Symfony\Component\Security\OAuth\AccessTokenType\BearerTokenType;
+use Symfony\Component\Security\OAuth\AccessTokenType\DpopTokenType;
 use Symfony\Component\Security\OAuth\ClientAuthentication\AbstractClientAssertion;
 use Symfony\Component\Security\OAuth\ClientAuthentication\AbstractTlsClientAuth;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientAuthenticationInterface;
@@ -53,6 +56,9 @@ class DeprecatedClassesTest extends TestCase
 
     public static function provideDeprecatedClasses(): iterable
     {
+        yield ['Symfony\Component\Security\Http\OAuth2\AccessTokenType\AccessTokenTypeInterface', AccessTokenTypeInterface::class];
+        yield ['Symfony\Component\Security\Http\OAuth2\AccessTokenType\BearerTokenType', BearerTokenType::class];
+        yield ['Symfony\Component\Security\Http\OAuth2\AccessTokenType\DpopTokenType', DpopTokenType::class];
         yield ['Symfony\Component\Security\Http\OAuth2\ClientAuthentication\AbstractClientAssertion', AbstractClientAssertion::class];
         yield ['Symfony\Component\Security\Http\OAuth2\ClientAuthentication\AbstractTlsClientAuth', AbstractTlsClientAuth::class];
         yield ['Symfony\Component\Security\Http\OAuth2\ClientAuthentication\ClientAuthenticationInterface', ClientAuthenticationInterface::class];

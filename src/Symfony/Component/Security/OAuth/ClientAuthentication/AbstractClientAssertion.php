@@ -12,13 +12,11 @@
 namespace Symfony\Component\Security\OAuth\ClientAuthentication;
 
 use Jose\Component\Core\Algorithm;
-use Jose\Component\Core\AlgorithmManager;
 use Jose\Component\Core\JWK;
-use Jose\Component\Signature\JWSBuilder;
-use Jose\Component\Signature\Serializer\CompactSerializer;
 use Psr\Clock\ClockInterface;
 use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException;
 use Symfony\Component\Security\OAuth\IssuerProviderInterface;
+use Symfony\Component\Security\OAuth\JwtSigner;
 
 /**
  * Authenticates the client with a JWT it signs itself, the assertion of RFC 7523, Section 2.2.
@@ -60,6 +58,8 @@ abstract class AbstractClientAssertion implements ClientAuthenticationInterface
      */
     public const EXPLICIT_TYPE = 'client-authentication+jwt';
 
+    private readonly JwtSigner $signer;
+
     /**
      * @param JWK                      $signingKey The key the assertion is signed with
      * @param Algorithm                $algorithm  The algorithm it is signed with, which the subclass picked from
@@ -69,8 +69,8 @@ abstract class AbstractClientAssertion implements ClientAuthenticationInterface
      * @param ?IssuerProviderInterface $issuer     The issuer identifier of the provider, which the assertion names as its audience, typed {@see EXPLICIT_TYPE}, or null to name the endpoint the request is made to, untyped, see {@see createAssertion()}
      */
     protected function __construct(
-        private readonly JWK $signingKey,
-        private readonly Algorithm $algorithm,
+        JWK $signingKey,
+        Algorithm $algorithm,
         private readonly int $lifetime,
         private readonly ?ClockInterface $clock,
         private readonly ?IssuerProviderInterface $issuer = null,
@@ -78,6 +78,8 @@ abstract class AbstractClientAssertion implements ClientAuthenticationInterface
         if (0 >= $lifetime) {
             throw new InvalidArgumentException(\sprintf('The lifetime of an OAuth2 client assertion must be a positive number of seconds, got %d.', $lifetime));
         }
+
+        $this->signer = new JwtSigner($signingKey, $algorithm);
     }
 
     /**
@@ -152,20 +154,7 @@ abstract class AbstractClientAssertion implements ClientAuthenticationInterface
             'exp' => $now + $this->lifetime,
         ];
 
-        $header = ['alg' => $this->algorithm->name()];
-        if (null !== $this->issuer) {
-            $header['typ'] = self::EXPLICIT_TYPE;
-        }
-        if ($this->signingKey->has('kid') && \is_string($kid = $this->signingKey->get('kid'))) {
-            $header['kid'] = $kid;
-        }
-
-        $jws = (new JWSBuilder(new AlgorithmManager([$this->algorithm])))
-            ->withPayload(json_encode($claims, flags: \JSON_THROW_ON_ERROR))
-            ->addSignature($this->signingKey, $header)
-            ->build();
-
-        return (new CompactSerializer())->serialize($jws, 0);
+        return $this->signer->sign($claims, null !== $this->issuer ? ['typ' => self::EXPLICIT_TYPE] : []);
     }
 }
 
