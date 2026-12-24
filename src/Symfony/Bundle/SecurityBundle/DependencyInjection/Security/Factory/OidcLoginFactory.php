@@ -258,7 +258,7 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
             ->integerNode('allowed_time_drift')
                 ->defaultValue(0)
                 ->min(0)
-                ->info('Allowed clock skew in seconds when validating ID token time claims.')
+                ->info('Allowed clock skew in seconds when validating the time claims of the ID token and of a JWT secured authorization response.')
             ->end()
             ->enumNode('user_data_source')
                 ->resolvesAtCompileTime()
@@ -314,7 +314,7 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
                 ->useAttributeAsKey('name')
                 ->scalarPrototype()->end()
                 ->defaultValue([])
-                ->info('Additional parameters of the authorization request (e.g. "prompt", "display", "ui_locales", "acr_values", "login_hint"). Listen to OidcAuthorizationRequestEvent to compute them per request.')
+                ->info('Additional parameters of the authorization request (e.g. "prompt", "display", "ui_locales", "acr_values", "login_hint"). Listen to OidcAuthorizationRequestEvent to compute them per request. A "response_mode" of "jwt", "query.jwt" or "form_post.jwt" asks for a JWT secured authorization response (JARM), verified with the keys and algorithms of "id_token_signature".')
                 ->validate()
                     ->ifTrue(static fn ($v): bool => (bool) array_intersect_key($v, array_flip(['response_type', 'client_id', 'redirect_uri', 'scope', 'state', 'nonce', 'code_challenge', 'code_challenge_method', 'max_age', 'dpop_jkt'])))
                     ->thenInvalid('The OIDC "authorization_params" option cannot set "response_type", "client_id", "redirect_uri", "scope", "state", "nonce", "code_challenge", "code_challenge_method", "max_age" nor "dpop_jkt": the authenticator manages these; use the dedicated "scope", "max_age" and "dpop" options.')
@@ -378,6 +378,10 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
             ->validate()
                 ->ifTrue(static fn ($v): bool => $v['backchannel_logout']['enabled'] && !$v['id_token_signature']['required'])
                 ->thenInvalid('The OIDC "backchannel_logout" option cannot be enabled while "id_token_signature.required" is false: a logout token arrives from whoever reaches the endpoint, with no token endpoint request and no TLS verification behind it, so its signature is the only thing making it the provider\'s.')
+            ->end()
+            ->validate()
+                ->ifTrue(static fn ($v): bool => \in_array($v['authorization_params']['response_mode'] ?? null, ['jwt', 'query.jwt', 'form_post.jwt', 'fragment.jwt'], true) && !$v['id_token_signature']['required'])
+                ->thenInvalid('The OIDC "authorization_params" option cannot ask for a JWT secured authorization response while "id_token_signature.required" is false: the response travels through the browser, so its signature is the only thing making it the provider\'s.')
             ->end()
             ->validate()
                 ->ifTrue(static fn ($v): bool => isset($v['client_authentication']['none']) && !$v['pkce']['enabled'])
@@ -620,6 +624,7 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
         $options['scope'] = $config['scope'];
         $options['user_data_source'] = $config['user_data_source'];
         $options['user_identifier_claim'] = $config['user_identifier_claim'];
+        $options['allowed_time_drift'] = $config['allowed_time_drift'];
         $options['pkce_enabled'] = $config['pkce']['enabled'];
         $options['pkce_method'] = $config['pkce']['method'];
         if (isset($config['max_age'])) {

@@ -12,6 +12,7 @@
 namespace Symfony\Component\Security\Http\Authenticator;
 
 use Psr\Clock\ClockInterface;
+use Symfony\Component\HttpFoundation\InputBag;
 use Symfony\Component\HttpFoundation\RedirectResponse;
 use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
@@ -53,6 +54,13 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
     // that no configuration can weaken them; "max_age" is owned too, as sending it
     // obliges this client to check the "auth_time" claim of the resulting ID token
     private const MANAGED_PARAMS = ['response_type', 'client_id', 'redirect_uri', 'scope', 'state', 'nonce', 'code_challenge', 'code_challenge_method', 'max_age', 'dpop_jkt'];
+
+    /**
+     * The response modes of JARM, which have the provider sign the authorization response as a JWT.
+     *
+     * @see https://openid.net/specs/oauth-v2-jarm.html#section-2.3
+     */
+    private const JWT_RESPONSE_MODES = ['jwt', 'query.jwt', 'form_post.jwt', 'fragment.jwt'];
 
     private array $options;
 
@@ -96,6 +104,7 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
             'pkce_method' => 'S256',
             'user_data_source' => 'userinfo',
             'user_identifier_claim' => 'sub',
+            'allowed_time_drift' => 0,
         ], $options);
 
         if (!\in_array($this->options['pkce_method'], ['S256', 'plain'], true)) {
@@ -238,6 +247,7 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
             'nonce' => $nonce,
             'code_verifier' => $codeVerifier,
             'redirect_uri' => $redirectUri,
+            'jwt_response' => \in_array($params['response_mode'] ?? null, self::JWT_RESPONSE_MODES, true),
         ]);
 
         $authorizationUrl = $authorizationEndpoint
@@ -258,19 +268,17 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
         // "query" mode puts it in the redirect; a provider on another site makes that POST
         // a cross-site one, which carries no "SameSite=Lax" cookie, so OidcCallbackRelayListener
         // has the browser post it again from the application, with the session cookie
-        if ($request->isMethod('POST')) {
-            $state = $request->request->getString('state');
-            $code = $request->request->getString('code');
-            $iss = $request->request->getString('iss');
-            $error = $request->request->getString('error');
-            $errorDescription = $request->request->getString('error_description');
-        } else {
-            $state = $request->query->getString('state');
-            $code = $request->query->getString('code');
-            $iss = $request->query->getString('iss');
-            $error = $request->query->getString('error');
-            $errorDescription = $request->query->getString('error_description');
+        $parameters = $request->isMethod('POST') ? $request->request : $request->query;
+
+        if ('' !== $response = $parameters->getString('response')) {
+            $parameters = new InputBag(array_filter($this->readJwtSecuredResponse($response), \is_string(...)));
         }
+
+        $state = $parameters->getString('state');
+        $code = $parameters->getString('code');
+        $iss = $parameters->getString('iss');
+        $error = $parameters->getString('error');
+        $errorDescription = $parameters->getString('error_description');
 
         // the "state" is validated first: an unauthenticated request would otherwise get an
         // attacker-supplied "error_description" stored in the session, through the exception
@@ -305,6 +313,10 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
         $nonce = \is_array($attempt) ? $attempt['nonce'] ?? null : null;
         $codeVerifier = \is_array($attempt) ? $attempt['code_verifier'] ?? null : null;
         $redirectUri = \is_array($attempt) ? $attempt['redirect_uri'] ?? null : null;
+
+        if ('' === $response && \is_array($attempt) && true === ($attempt['jwt_response'] ?? false)) {
+            throw new AuthenticationException('The OIDC provider was asked for a JWT secured authorization response, but the callback does not carry one.');
+        }
 
         $this->checkIssuerParameter($iss);
         $this->checkForProviderError($error, $errorDescription);
@@ -449,6 +461,53 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
             // only the matched attempt was consumed: a provider error for one tab
             // must not cancel the logins pending in the others
             throw new AuthenticationException(\sprintf('OIDC provider returned an error: "%s"', $description));
+        }
+    }
+
+    /**
+     * Reads the parameters of a JWT secured authorization response (JARM).
+     *
+     * The JWT is checked in the order of JARM, Section 2.4: its issuer first, so that a response from another issuer never gets the provider keys fetched (Section 5.1), then its audience, its expiry and its signature.
+     * The parameters sent next to it are ignored, and its claims are returned only once every check passed.
+     *
+     * @see https://openid.net/specs/oauth-v2-jarm.html#section-2.4
+     *
+     * @return array<string, mixed>
+     */
+    private function readJwtSecuredResponse(string $response): array
+    {
+        if (null === $this->signatureVerifier) {
+            throw new AuthenticationException('The OIDC authorization response is a JWT, and no signature verifier is configured to verify it.');
+        }
+
+        try {
+            $claims = $this->idToken->decode($response);
+        } catch (AuthenticationException $e) {
+            throw new AuthenticationException('The OIDC authorization response is not a valid JWT.', previous: $e);
+        }
+
+        $issuer = $this->discovery->getConfiguration()['issuer'] ?? null;
+        if (!\is_string($issuer) || !\is_string($claims['iss'] ?? null) || !hash_equals($issuer, $claims['iss'])) {
+            throw new AuthenticationException('The OIDC authorization response was not issued by the expected issuer.');
+        }
+
+        $audience = \is_string($claims['aud'] ?? null) ? [$claims['aud']] : $claims['aud'] ?? null;
+        if (!\is_array($audience) || !\in_array($this->clientId, $audience, true)) {
+            throw new AuthenticationException('The OIDC authorization response is not intended for this client.');
+        }
+
+        $expiry = $claims['exp'] ?? null;
+        if (!\is_int($expiry) && !\is_float($expiry)) {
+            throw new AuthenticationException('The OIDC authorization response carries no "exp" claim.');
+        }
+        if (($this->clock?->now()->getTimestamp() ?? time()) >= $expiry + $this->options['allowed_time_drift']) {
+            throw new AuthenticationException('The OIDC authorization response has expired.');
+        }
+
+        try {
+            return $this->signatureVerifier->verify($response);
+        } catch (AuthenticationException $e) {
+            throw new AuthenticationException('The signature of the OIDC authorization response could not be verified.', previous: $e);
         }
     }
 

@@ -317,6 +317,62 @@ class OidcLoginFactoryTest extends TestCase
         ], $factory);
     }
 
+    #[DataProvider('provideJwtResponseModes')]
+    public function testAJwtSecuredResponseRequiresTheIdTokenSignature(string $responseMode)
+    {
+        $factory = new OidcLoginFactory();
+
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage('The OIDC "authorization_params" option cannot ask for a JWT secured authorization response while "id_token_signature.required" is false');
+
+        $this->processConfig([
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => 'app.client_authentication',
+            'authorization_params' => ['response_mode' => $responseMode],
+            'id_token_signature' => ['required' => false],
+        ], $factory);
+    }
+
+    #[DataProvider('provideJwtResponseModes')]
+    public function testAJwtSecuredResponseIsAskedForThroughTheAuthorizationParams(string $responseMode)
+    {
+        $container = new ContainerBuilder();
+        $factory = new OidcLoginFactory();
+
+        $factory->createAuthenticator($container, 'main', $this->processConfig([
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => 'app.client_authentication',
+            'authorization_params' => ['response_mode' => $responseMode],
+        ], $factory), 'userprovider');
+
+        $authenticator = $container->getDefinition('security.authenticator.oidc_login.main');
+        $this->assertSame(['response_mode' => $responseMode], $authenticator->getArgument(9));
+        $this->assertEquals(new Reference('security.authenticator.oidc_login.signature_verifier.main'), $authenticator->getArgument(10));
+    }
+
+    public static function provideJwtResponseModes(): iterable
+    {
+        yield 'jwt' => ['jwt'];
+        yield 'query.jwt' => ['query.jwt'];
+        yield 'form_post.jwt' => ['form_post.jwt'];
+        yield 'fragment.jwt' => ['fragment.jwt'];
+    }
+
+    public function testAnUnsignedResponseModeDoesNotRequireTheIdTokenSignature()
+    {
+        $finalizedConfig = $this->processConfig([
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => 'app.client_authentication',
+            'authorization_params' => ['response_mode' => 'form_post'],
+            'id_token_signature' => ['required' => false],
+        ], new OidcLoginFactory());
+
+        $this->assertFalse($finalizedConfig['id_token_signature']['required']);
+    }
+
     public function testPkceMethodRejectsUnknownValue()
     {
         $factory = new OidcLoginFactory();
@@ -439,6 +495,21 @@ class OidcLoginFactoryTest extends TestCase
 
         $authenticator = $container->getDefinition('security.authenticator.oidc_login.main');
         $this->assertEquals(new Reference('security.authenticator.oidc_login.id_token.main'), $authenticator->getArgument(4));
+    }
+
+    public function testAllowedTimeDriftIsInjectedIntoTheAuthenticatorOptions()
+    {
+        $container = new ContainerBuilder();
+        $factory = new OidcLoginFactory();
+
+        $factory->createAuthenticator($container, 'main', $this->processConfig([
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => 'app.client_authentication',
+            'allowed_time_drift' => 60,
+        ], $factory), 'userprovider');
+
+        $this->assertSame(60, $container->getDefinition('security.authenticator.oidc_login.main')->getArgument(8)['allowed_time_drift']);
     }
 
     #[DataProvider('provideNegativeTtls')]
