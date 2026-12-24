@@ -33,7 +33,7 @@ final class OidcCallbackRelayListener extends AbstractListener
     /**
      * The parameters OidcLoginAuthenticator reads from a posted authorization response.
      */
-    private const RESPONSE_PARAMETERS = ['state', 'code', 'iss', 'error', 'error_description'];
+    private const RESPONSE_PARAMETERS = ['state', 'code', 'iss', 'error', 'error_description', 'response'];
 
     private const SCRIPT = 'document.forms[0].submit()';
 

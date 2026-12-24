@@ -545,6 +545,271 @@ class OidcLoginAuthenticatorTest extends TestCase
         $this->createAuthenticator()->authenticate($request);
     }
 
+    /**
+     * JARM, Sections 2.3.1 and 2.3.3: the response is a single "response" parameter, in the redirect or in the posted form, carrying the JWT the provider signed.
+     */
+    #[DataProvider('provideJwtSecuredResponseMethods')]
+    public function testAuthenticateReadsAJwtSecuredResponse(string $method)
+    {
+        $nonce = bin2hex(random_bytes(16));
+        $state = bin2hex(random_bytes(16));
+
+        $this->oidcClient->expects($this->once())
+            ->method('exchangeCode')
+            ->with('jarm-code', 'http://localhost/oidc/callback', $this->anything())
+            ->willReturn(['access_token' => 'access-123', 'id_token' => $this->buildSignedIdToken(['nonce' => $nonce])]);
+        $this->oidcClient->method('fetchUserInfo')->willReturn(['sub' => 'user-42']);
+
+        $request = $this->createJwtSecuredCallbackRequest($method, ['response' => self::buildJwtSecuredResponse(['code' => 'jarm-code', 'state' => $state])], $state, $nonce);
+        $passport = $this->createAuthenticator(signatureVerifier: $this->createSignatureVerifier())->authenticate($request);
+
+        $this->assertSame('user-42', $passport->getBadge(UserBadge::class)->getUserIdentifier());
+    }
+
+    public static function provideJwtSecuredResponseMethods(): iterable
+    {
+        yield 'query.jwt' => ['GET'];
+        yield 'form_post.jwt' => ['POST'];
+    }
+
+    /**
+     * JARM, Section 2.4: the JWT is the whole response, so the parameters sent next to it are not read.
+     */
+    public function testAuthenticateIgnoresTheParametersSentNextToAJwtSecuredResponse()
+    {
+        $nonce = bin2hex(random_bytes(16));
+        $state = bin2hex(random_bytes(16));
+
+        $this->oidcClient->expects($this->once())
+            ->method('exchangeCode')
+            ->with('jarm-code', 'http://localhost/oidc/callback', $this->anything())
+            ->willReturn(['access_token' => 'access-123', 'id_token' => $this->buildSignedIdToken(['nonce' => $nonce])]);
+        $this->oidcClient->method('fetchUserInfo')->willReturn(['sub' => 'user-42']);
+
+        $request = $this->createJwtSecuredCallbackRequest('GET', [
+            'response' => self::buildJwtSecuredResponse(['code' => 'jarm-code', 'state' => $state]),
+            'code' => 'injected-code',
+            'error' => 'access_denied',
+        ], $state, $nonce);
+        $passport = $this->createAuthenticator(signatureVerifier: $this->createSignatureVerifier())->authenticate($request);
+
+        $this->assertSame('user-42', $passport->getBadge(UserBadge::class)->getUserIdentifier());
+    }
+
+    /**
+     * A provider asked for a JWT secured response that answers without one is refused, an unsigned error included.
+     */
+    #[DataProvider('provideUnsignedResponses')]
+    public function testAuthenticateRefusesAnUnsignedResponseToARequestForAJwtSecuredOne(string $method, array $parameters)
+    {
+        $state = bin2hex(random_bytes(16));
+        $this->oidcClient->expects($this->never())->method('exchangeCode');
+
+        $request = $this->createJwtSecuredCallbackRequest($method, ['state' => $state] + $parameters, $state, bin2hex(random_bytes(16)));
+
+        $this->expectException(AuthenticationException::class);
+        $this->expectExceptionMessage('The OIDC provider was asked for a JWT secured authorization response, but the callback does not carry one.');
+
+        $this->createAuthenticator(signatureVerifier: $this->createSignatureVerifier())->authenticate($request);
+    }
+
+    public static function provideUnsignedResponses(): iterable
+    {
+        yield 'a code in the redirect' => ['GET', ['code' => 'auth-code']];
+        yield 'a posted code' => ['POST', ['code' => 'auth-code']];
+        yield 'an error' => ['GET', ['error' => 'access_denied', 'error_description' => 'User denied access']];
+    }
+
+    #[DataProvider('provideJwtSecuredResponsesBreakingAProcessingRule')]
+    public function testAuthenticateRefusesAJwtSecuredResponseBreakingAProcessingRule(string $response, string $expectedMessage)
+    {
+        $this->oidcClient->expects($this->never())->method('exchangeCode');
+
+        $request = $this->createJwtSecuredCallbackRequest('GET', ['response' => $response], 'the-state', bin2hex(random_bytes(16)));
+
+        $this->expectException(AuthenticationException::class);
+        $this->expectExceptionMessage($expectedMessage);
+
+        $this->createAuthenticator(signatureVerifier: $this->createSignatureVerifier())->authenticate($request);
+    }
+
+    public static function provideJwtSecuredResponsesBreakingAProcessingRule(): iterable
+    {
+        yield 'not a JWT' => ['not-a-jwt', 'The OIDC authorization response is not a valid JWT.'];
+        yield 'another issuer' => [self::buildJwtSecuredResponse(['iss' => 'https://attacker.example.com', 'state' => 'the-state']), 'The OIDC authorization response was not issued by the expected issuer.'];
+        yield 'no issuer' => [self::buildJwtSecuredResponse(['iss' => null, 'state' => 'the-state']), 'The OIDC authorization response was not issued by the expected issuer.'];
+        yield 'another audience' => [self::buildJwtSecuredResponse(['aud' => 'another-client', 'state' => 'the-state']), 'The OIDC authorization response is not intended for this client.'];
+        yield 'audiences without this client' => [self::buildJwtSecuredResponse(['aud' => ['another-client', 'a-third-one'], 'state' => 'the-state']), 'The OIDC authorization response is not intended for this client.'];
+        yield 'no expiry' => [self::buildJwtSecuredResponse(['exp' => null, 'state' => 'the-state']), 'The OIDC authorization response carries no "exp" claim.'];
+        yield 'expired' => [self::buildJwtSecuredResponse(['exp' => time() - 1, 'state' => 'the-state']), 'The OIDC authorization response has expired.'];
+
+        [$header, $payload] = explode('.', self::buildJwtSecuredResponse(['state' => 'the-state']));
+        yield 'forged signature' => [$header.'.'.$payload.'.'.rtrim(strtr(base64_encode('forged-signature'), '+/', '-_'), '='), 'The signature of the OIDC authorization response could not be verified.'];
+        yield 'no signature at all' => [rtrim(strtr(base64_encode(json_encode(['alg' => 'none'])), '+/', '-_'), '=').'.'.$payload.'.', 'The signature of the OIDC authorization response could not be verified.'];
+    }
+
+    /**
+     * JARM, Section 5.1: the issuer is checked before the provider keys are fetched, so that a forged response never makes the client reach out.
+     */
+    public function testAuthenticateChecksTheIssuerOfAJwtSecuredResponseBeforeFetchingTheProviderKeys()
+    {
+        $jwksClient = new MockHttpClient(new JsonMockResponse(['keys' => []]));
+        $signatureVerifier = new OidcSignatureVerifier($this->discovery, new ArrayAdapter(), $jwksClient, ['ES256']);
+        $request = $this->createJwtSecuredCallbackRequest('GET', ['response' => self::buildJwtSecuredResponse(['iss' => 'https://attacker.example.com', 'state' => 'the-state'])], 'the-state', bin2hex(random_bytes(16)));
+
+        try {
+            $this->createAuthenticator(signatureVerifier: $signatureVerifier)->authenticate($request);
+            $this->fail('The response of another issuer was accepted.');
+        } catch (AuthenticationException $e) {
+            $this->assertSame('The OIDC authorization response was not issued by the expected issuer.', $e->getMessage());
+        }
+
+        $this->assertSame(0, $jwksClient->getRequestsCount());
+    }
+
+    public function testAuthenticateAcceptsAJwtSecuredResponseNamingSeveralAudiences()
+    {
+        $nonce = bin2hex(random_bytes(16));
+        $state = bin2hex(random_bytes(16));
+
+        $this->oidcClient->method('exchangeCode')->willReturn(['access_token' => 'access-123', 'id_token' => $this->buildSignedIdToken(['nonce' => $nonce])]);
+        $this->oidcClient->method('fetchUserInfo')->willReturn(['sub' => 'user-42']);
+
+        $request = $this->createJwtSecuredCallbackRequest('GET', ['response' => self::buildJwtSecuredResponse(['aud' => ['another-client', 'test-client-id'], 'code' => 'jarm-code', 'state' => $state])], $state, $nonce);
+        $passport = $this->createAuthenticator(signatureVerifier: $this->createSignatureVerifier())->authenticate($request);
+
+        $this->assertSame('user-42', $passport->getBadge(UserBadge::class)->getUserIdentifier());
+    }
+
+    /**
+     * The expiry of a JWT secured response gets the "allowed_time_drift" the ID token gets.
+     */
+    public function testAuthenticateAcceptsAJwtSecuredResponseExpiredWithinTheAllowedTimeDrift()
+    {
+        $clock = new MockClock();
+        $nonce = bin2hex(random_bytes(16));
+        $state = bin2hex(random_bytes(16));
+
+        $this->oidcClient->method('exchangeCode')->willReturn(['access_token' => 'access-123', 'id_token' => $this->buildSignedIdToken(['nonce' => $nonce])]);
+        $this->oidcClient->method('fetchUserInfo')->willReturn(['sub' => 'user-42']);
+
+        $request = $this->createJwtSecuredCallbackRequest('GET', ['response' => self::buildJwtSecuredResponse(['exp' => $clock->now()->getTimestamp() - 10, 'code' => 'jarm-code', 'state' => $state])], $state, $nonce);
+        $passport = $this->createAuthenticator(['allowed_time_drift' => 30], signatureVerifier: $this->createSignatureVerifier(), clock: $clock)->authenticate($request);
+
+        $this->assertSame('user-42', $passport->getBadge(UserBadge::class)->getUserIdentifier());
+    }
+
+    /**
+     * JARM, Section 2.1: an error response is signed too, and is reported once the JWT passed every check.
+     */
+    public function testAuthenticateReportsAnErrorTheProviderSignedInAJwtSecuredResponse()
+    {
+        $state = bin2hex(random_bytes(16));
+        $this->oidcClient->expects($this->never())->method('exchangeCode');
+
+        $request = $this->createJwtSecuredCallbackRequest('POST', ['response' => self::buildJwtSecuredResponse(['error' => 'access_denied', 'error_description' => 'User denied access', 'state' => $state])], $state, bin2hex(random_bytes(16)));
+
+        $this->expectException(AuthenticationException::class);
+        $this->expectExceptionMessage('OIDC provider returned an error: "User denied access"');
+
+        $this->createAuthenticator(signatureVerifier: $this->createSignatureVerifier())->authenticate($request);
+    }
+
+    public function testAuthenticateRefusesAJwtSecuredResponseWithoutASignatureVerifier()
+    {
+        $state = bin2hex(random_bytes(16));
+        $this->oidcClient->expects($this->never())->method('exchangeCode');
+
+        $request = $this->createJwtSecuredCallbackRequest('GET', ['response' => self::buildJwtSecuredResponse(['code' => 'jarm-code', 'state' => $state])], $state, bin2hex(random_bytes(16)));
+
+        $this->expectException(AuthenticationException::class);
+        $this->expectExceptionMessage('The OIDC authorization response is a JWT, and no signature verifier is configured to verify it.');
+
+        $this->createAuthenticator()->authenticate($request);
+    }
+
+    /**
+     * A JWT secured response to a request that did not ask for one is no downgrade, so it is read, every check included.
+     */
+    public function testAuthenticateReadsAJwtSecuredResponseTheRequestDidNotAskFor()
+    {
+        $nonce = bin2hex(random_bytes(16));
+        $state = bin2hex(random_bytes(16));
+
+        $this->oidcClient->expects($this->once())
+            ->method('exchangeCode')
+            ->with('jarm-code', 'http://localhost/oidc/callback', $this->anything())
+            ->willReturn(['access_token' => 'access-123', 'id_token' => $this->buildSignedIdToken(['nonce' => $nonce])]);
+        $this->oidcClient->method('fetchUserInfo')->willReturn(['sub' => 'user-42']);
+
+        $request = $this->createJwtSecuredCallbackRequest('GET', ['response' => self::buildJwtSecuredResponse(['code' => 'jarm-code', 'state' => $state])], $state, $nonce, false);
+        $passport = $this->createAuthenticator(signatureVerifier: $this->createSignatureVerifier())->authenticate($request);
+
+        $this->assertSame('user-42', $passport->getBadge(UserBadge::class)->getUserIdentifier());
+    }
+
+    /**
+     * The "iss" claim of the JWT is the "iss" parameter of RFC 9207, so a provider announcing that parameter needs no other.
+     */
+    public function testTheIssuerOfAJwtSecuredResponseIsTheRfc9207Parameter()
+    {
+        $this->discovery = $this->createDiscovery([
+            'authorization_endpoint' => 'https://provider.example.com/authorize',
+            'token_endpoint' => 'https://provider.example.com/token',
+            'issuer' => 'https://provider.example.com',
+            'userinfo_endpoint' => 'https://provider.example.com/userinfo',
+            'jwks_uri' => 'https://provider.example.com/jwks',
+            'authorization_response_iss_parameter_supported' => true,
+        ]);
+        $nonce = bin2hex(random_bytes(16));
+        $state = bin2hex(random_bytes(16));
+
+        $this->oidcClient->method('exchangeCode')->willReturn(['access_token' => 'access-123', 'id_token' => $this->buildSignedIdToken(['nonce' => $nonce])]);
+        $this->oidcClient->method('fetchUserInfo')->willReturn(['sub' => 'user-42']);
+
+        $request = $this->createJwtSecuredCallbackRequest('GET', ['response' => self::buildJwtSecuredResponse(['code' => 'jarm-code', 'state' => $state])], $state, $nonce);
+        $passport = $this->createAuthenticator(signatureVerifier: $this->createSignatureVerifier())->authenticate($request);
+
+        $this->assertSame('user-42', $passport->getBadge(UserBadge::class)->getUserIdentifier());
+    }
+
+    /**
+     * The attempt remembers whether it asked for a JWT secured response, which is what refuses an unsigned one on the callback.
+     */
+    #[DataProvider('provideResponseModes')]
+    public function testTheAttemptRemembersWhetherItAskedForAJwtSecuredResponse(?string $responseMode, bool $expected)
+    {
+        $authenticator = $this->createAuthenticator(authorizationParams: null === $responseMode ? [] : ['response_mode' => $responseMode]);
+        $request = $this->createRequestWithSession('/protected');
+
+        parse_str(parse_url($authenticator->start($request)->getTargetUrl(), \PHP_URL_QUERY), $params);
+
+        $this->assertSame($expected, $request->getSession()->get('_security.oidc_login.main.attempt.'.$params['state'])['jwt_response']);
+    }
+
+    public static function provideResponseModes(): iterable
+    {
+        yield 'the default' => [null, false];
+        yield 'form_post' => ['form_post', false];
+        yield 'jwt' => ['jwt', true];
+        yield 'query.jwt' => ['query.jwt', true];
+        yield 'form_post.jwt' => ['form_post.jwt', true];
+        yield 'fragment.jwt' => ['fragment.jwt', true];
+    }
+
+    public function testTheAttemptRemembersAJwtSecuredResponseAListenerAskedFor()
+    {
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addListener(OidcAuthorizationRequestEvent::class, static fn (OidcAuthorizationRequestEvent $event) => $event->setParam('response_mode', 'form_post.jwt'));
+        $authenticator = $this->createAuthenticator(eventDispatcher: $dispatcher);
+        $request = $this->createRequestWithSession('/protected');
+
+        parse_str(parse_url($authenticator->start($request)->getTargetUrl(), \PHP_URL_QUERY), $params);
+
+        $this->assertSame('form_post.jwt', $params['response_mode']);
+        $this->assertTrue($request->getSession()->get('_security.oidc_login.main.attempt.'.$params['state'])['jwt_response']);
+    }
+
     public function testAuthenticateWithInvalidState()
     {
         $authenticator = $this->createAuthenticator();
@@ -2065,6 +2330,45 @@ class OidcLoginAuthenticatorTest extends TestCase
         $encode = static fn (array $value): string => rtrim(strtr(base64_encode(json_encode($value)), '+/', '-_'), '=');
 
         return $encode(['alg' => 'none', 'typ' => 'JWT']).'.'.$encode($this->buildIdTokenClaims($extraClaims)).'.';
+    }
+
+    /**
+     * A callback carrying the given parameters, for an attempt that asked for a JWT secured response or not.
+     *
+     * @param array<string, string> $parameters
+     */
+    private function createJwtSecuredCallbackRequest(string $method, array $parameters, string $state, string $nonce, bool $askedForAJwtSecuredResponse = true): Request
+    {
+        $request = Request::create('/oidc/callback', $method, $parameters);
+        $request->setSession(new Session(new MockArraySessionStorage()));
+
+        $request->getSession()->set('_security.oidc_login.main.attempt.'.$state, [
+            'nonce' => $nonce,
+            'code_verifier' => bin2hex(random_bytes(32)),
+            'redirect_uri' => 'http://localhost/oidc/callback',
+            'jwt_response' => $askedForAJwtSecuredResponse,
+        ]);
+
+        return $request;
+    }
+
+    /**
+     * A JWT secured authorization response, signed with the key the provider publishes in createSignatureVerifier().
+     *
+     * @param array<string, mixed> $claims
+     */
+    private static function buildJwtSecuredResponse(array $claims): string
+    {
+        return (new CompactSerializer())->serialize(
+            (new JWSBuilder(new AlgorithmManager([new ES256()])))
+                ->withPayload(json_encode(array_merge([
+                    'iss' => 'https://provider.example.com',
+                    'aud' => 'test-client-id',
+                    'exp' => time() + 600,
+                ], $claims)))
+                ->addSignature(new JWK(self::DPOP_JWK), ['alg' => 'ES256', 'kid' => 'signing-key'])
+                ->build()
+        );
     }
 
     private function createSignatureVerifier(): OidcSignatureVerifier

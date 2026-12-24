@@ -78,6 +78,15 @@ class OidcCallbackRelayListenerTest extends TestCase
         $this->assertFalse($request->getSession()->isStarted());
     }
 
+    public function testPostsAJwtSecuredResponseAgain()
+    {
+        $event = new RequestEvent($this->createStub(HttpKernelInterface::class), self::createCallback('POST', '/oidc/callback', ['response' => 'eyJhbGciOiJFUzI1NiJ9.eyJzdGF0ZSI6InRoZS1zdGF0ZSJ9.c2lnbmF0dXJl']), HttpKernelInterface::MAIN_REQUEST);
+
+        $this->createListener()->authenticate($event);
+
+        $this->assertStringContainsString('<input type="hidden" name="response" value="eyJhbGciOiJFUzI1NiJ9.eyJzdGF0ZSI6InRoZS1zdGF0ZSJ9.c2lnbmF0dXJl">', $event->getResponse()->getContent());
+    }
+
     public function testTheContentSecurityPolicyAllowsTheScriptOfThePageOnly()
     {
         $event = new RequestEvent($this->createStub(HttpKernelInterface::class), self::createCallback(), HttpKernelInterface::MAIN_REQUEST);

@@ -11,7 +11,11 @@
 
 namespace Symfony\Bundle\SecurityBundle\Tests\Functional;
 
+use Jose\Component\Core\AlgorithmManager;
 use Jose\Component\Core\JWK;
+use Jose\Component\Signature\Algorithm\ES256;
+use Jose\Component\Signature\JWSBuilder;
+use Jose\Component\Signature\Serializer\CompactSerializer;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use Symfony\Component\HttpClient\MockHttpClient;
@@ -332,6 +336,77 @@ class OidcLoginRouteLoaderTest extends AbstractWebTestCase
         $this->assertNull($client->getContainer()->get('security.token_storage')->getToken());
     }
 
+    public function testAJwtSecuredResponseWithoutTheSessionCookieIsPostedAgainAndRead()
+    {
+        $client = $this->createClient(['test_case' => 'OidcLoginRouteLoader', 'root_config' => 'config_oidc_jarm.yml']);
+        $client->disableReboot();
+        $httpClient = new MockHttpClient($this->mockProvider([]));
+        $client->getContainer()->set(HttpClientInterface::class, $httpClient);
+
+        $client->request('GET', '/oidc/start');
+        parse_str(parse_url($client->getResponse()->headers->get('Location'), \PHP_URL_QUERY), $query);
+        $this->assertSame('form_post.jwt', $query['response_mode']);
+        $httpClient->setResponseFactory($this->mockProvider(['access_token' => 'access-123', 'id_token' => self::signedJwt([
+            'iss' => 'https://accounts.example.com',
+            'aud' => 'client_id',
+            'sub' => 'john',
+            'iat' => time(),
+            'exp' => time() + 300,
+            'nonce' => $query['nonce'],
+        ])]));
+
+        $cookies = $client->getCookieJar()->all();
+        $client->getCookieJar()->clear();
+        $crawler = $client->request('POST', '/oidc/callback', ['response' => self::signedJwt([
+            'iss' => 'https://accounts.example.com',
+            'aud' => 'client_id',
+            'exp' => time() + 300,
+            'state' => $query['state'],
+            'code' => 'the-code',
+        ])]);
+
+        $this->assertResponseStatusCodeSame(200);
+
+        foreach ($cookies as $cookie) {
+            $client->getCookieJar()->set($cookie);
+        }
+        $client->submit($crawler->filter('form')->form());
+
+        $this->assertResponseRedirects('http://localhost/');
+        $this->assertSame('john', $client->getContainer()->get('security.token_storage')->getToken()?->getUserIdentifier());
+    }
+
+    public function testAnUnsignedResponseToARequestForAJwtSecuredOneIsRefused()
+    {
+        $client = $this->createClient(['test_case' => 'OidcLoginRouteLoader', 'root_config' => 'config_oidc_jarm.yml']);
+        $client->disableReboot();
+        $client->getContainer()->set(HttpClientInterface::class, new MockHttpClient($this->mockProvider([])));
+
+        $client->request('GET', '/oidc/start');
+        parse_str(parse_url($client->getResponse()->headers->get('Location'), \PHP_URL_QUERY), $query);
+
+        $client->request('POST', '/oidc/callback', ['state' => $query['state'], 'code' => 'the-code']);
+
+        $this->assertResponseRedirects('http://localhost/login');
+        $this->assertSame('The OIDC provider was asked for a JWT secured authorization response, but the callback does not carry one.', $client->getRequest()->getSession()->get(SecurityRequestAttributes::AUTHENTICATION_ERROR)?->getMessage());
+        $this->assertNull($client->getContainer()->get('security.token_storage')->getToken());
+    }
+
+    /**
+     * A JWT the provider signs with the key its JWKS publishes in mockProvider().
+     *
+     * @param array<string, mixed> $claims
+     */
+    private static function signedJwt(array $claims): string
+    {
+        return (new CompactSerializer())->serialize(
+            (new JWSBuilder(new AlgorithmManager([new ES256()])))
+                ->withPayload(json_encode($claims))
+                ->addSignature(self::dpopKey(), ['alg' => 'ES256', 'kid' => 'provider-key'])
+                ->build()
+        );
+    }
+
     private static function idToken(string $nonce): string
     {
         $encode = static fn (array $data): string => rtrim(strtr(base64_encode(json_encode($data)), '+/', '-_'), '=');
@@ -365,6 +440,10 @@ class OidcLoginRouteLoaderTest extends AbstractWebTestCase
                     'userinfo_endpoint' => 'https://accounts.example.com/userinfo',
                     'jwks_uri' => 'https://accounts.example.com/jwks',
                 ]);
+            }
+
+            if (str_contains($url, '/jwks')) {
+                return new JsonMockResponse(['keys' => [self::dpopKey()->toPublic()->all() + ['kid' => 'provider-key', 'use' => 'sig', 'alg' => 'ES256']]]);
             }
 
             if (str_contains($url, '/token')) {
