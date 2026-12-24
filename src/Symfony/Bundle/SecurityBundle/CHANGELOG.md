@@ -1,6 +1,11 @@
 CHANGELOG
 =========
 
+8.3
+---
+
+ * Require a role, a group or an entitlement of the access token with an `OAUTH2_ROLE(...)`, `OAUTH2_GROUP(...)` or `OAUTH2_ENTITLEMENT(...)` attribute
+
 8.2
 ---
 
