@@ -19,6 +19,7 @@ use Symfony\Component\Clock\MockClock;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\JsonMockResponse;
 use Symfony\Component\HttpClient\Response\MockResponse;
+use Symfony\Component\Security\OAuth\AccessTokenType\BearerTokenType;
 use Symfony\Component\Security\OAuth\AccessTokenType\DpopTokenType;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientAuthenticationInterface;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientSecretBasic;
@@ -614,6 +615,23 @@ class TokenEndpointTest extends TestCase
         $endpoint->request([], ['local_cert' => '/path/to/another.pem']);
 
         $this->assertSame(self::CERTIFICATE['local_cert'], $this->requests[0]['options']['local_cert']);
+    }
+
+    public function testNamesItsUrlItsClientAndTheTypeOfTokenItAsksFor()
+    {
+        $tokenType = new DpopTokenType(new DpopProofFactory(new JWK(self::JWK), 'ES256'));
+        $endpoint = new TokenEndpoint(new MockHttpClient(), self::TOKEN_ENDPOINT, 'client-id', new NoClientAuthentication(), $tokenType);
+
+        $this->assertSame(self::TOKEN_ENDPOINT, $endpoint->getUrl());
+        $this->assertSame('client-id', $endpoint->getClientId());
+        $this->assertSame($tokenType, $endpoint->getAccessTokenType());
+    }
+
+    public function testAsksForABearerTokenByDefault()
+    {
+        $endpoint = new TokenEndpoint(new MockHttpClient(), self::TOKEN_ENDPOINT, 'client-id', new NoClientAuthentication());
+
+        $this->assertInstanceOf(BearerTokenType::class, $endpoint->getAccessTokenType());
     }
 
     public static function provideGrants(): iterable

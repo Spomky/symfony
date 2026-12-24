@@ -1,0 +1,232 @@
+<?php
+
+/*
+ * This file is part of the Symfony package.
+ *
+ * (c) Fabien Potencier <fabien@symfony.com>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace Symfony\Component\Security\OAuth;
+
+use Psr\Cache\CacheItemInterface;
+use Psr\Cache\CacheItemPoolInterface;
+use Psr\Clock\ClockInterface;
+use Symfony\Component\Lock\Exception\ExceptionInterface as LockExceptionInterface;
+use Symfony\Component\Lock\LockFactory;
+use Symfony\Component\Lock\LockInterface;
+use Symfony\Component\Security\OAuth\AccessTokenType\BoundTokenTypeInterface;
+use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException;
+use Symfony\Component\Security\OAuth\Grant\GrantInterface;
+
+/**
+ * Provides the access tokens a client obtains with a grant, and keeps them in a cache pool until they expire.
+ *
+ * The pool is the only place a token is kept, so it must be shared by every instance of the application.
+ * A token is a secret there. Encrypt it with the marshaller of the pool, such as SodiumMarshaller, as this class encrypts nothing.
+ *
+ * A token is kept until its expiration minus a margin, which also covers the clock skew between instances.
+ * A token that expires within the margin is not kept, nor is a token without expiration unless a default lifetime is given.
+ * RFC 6749, Section 5.1 lets the server document that lifetime, and a token kept too long is refused with a 401, after which invalidate() forgets it.
+ *
+ * With a lock factory on a store every instance shares, one instance requests a new token while the others wait a bounded time for it.
+ * Without one, or once the wait is over, each instance requests its own.
+ *
+ * Without a pool, each call requests a token, invalidate() does nothing, and the lock factory is not used.
+ *
+ * A token is kept and returned without its refresh token.
+ *
+ * @author Florent Morselli <florent.morselli@spomky-labs.com>
+ */
+final class TokenProvider implements TokenProviderInterface
+{
+    /**
+     * How long the lock lives at most, in seconds, longer than a token request takes.
+     */
+    private const LOCK_TTL = 30.0;
+
+    /**
+     * How long an instance waits for the lock before requesting a token anyway, in seconds.
+     */
+    private const LOCK_WAIT = 5.0;
+
+    /**
+     * How long an instance waiting for the lock sleeps between two attempts, in microseconds.
+     */
+    private const LOCK_RETRY_DELAY = 100_000;
+
+    /**
+     * @param ?CacheItemPoolInterface $pool            The pool the tokens are kept in, or null to keep none
+     * @param int                     $margin          How long before its expiration a token is no longer kept, in seconds
+     * @param ?ClockInterface         $clock           The clock the lifetime of a token in the pool is counted with
+     * @param ?int                    $defaultLifetime How long a token without expiration is kept, in seconds; null keeps none
+     */
+    public function __construct(
+        private readonly TokenEndpoint $tokenEndpoint,
+        private readonly GrantInterface $grant,
+        private readonly ?CacheItemPoolInterface $pool,
+        private readonly ?LockFactory $lockFactory = null,
+        private readonly int $margin = 60,
+        private readonly ?ClockInterface $clock = null,
+        private readonly ?int $defaultLifetime = null,
+    ) {
+        if (0 > $margin) {
+            throw new InvalidArgumentException(\sprintf('The margin of an OAuth2 token provider cannot be negative, got %d seconds.', $margin));
+        }
+
+        if (null !== $defaultLifetime && 0 >= $defaultLifetime) {
+            throw new InvalidArgumentException('The default lifetime of the tokens of an OAuth2 token provider must be a positive number of seconds.');
+        }
+    }
+
+    public function getAccessToken(): AccessToken
+    {
+        if (null === $this->pool) {
+            return $this->requestToken();
+        }
+
+        $hash = $this->hashKey();
+        $key = 'oauth_token.'.$hash;
+        $item = $this->pool->getItem($key);
+
+        if (null !== $token = self::read($item)) {
+            return $token;
+        }
+
+        if (null === $this->lockFactory) {
+            return $this->requestAndKeepToken($item);
+        }
+
+        $lock = $this->lockFactory->createLock('oauth_token_lock.'.$hash, self::LOCK_TTL, false);
+        $acquired = $this->acquire($lock, $key);
+
+        try {
+            $item = $this->pool->getItem($key);
+
+            return self::read($item) ?? $this->requestAndKeepToken($item);
+        } finally {
+            if ($acquired) {
+                $this->release($lock);
+            }
+        }
+    }
+
+    public function invalidate(AccessToken $token): void
+    {
+        if (null === $this->pool) {
+            return;
+        }
+
+        $key = 'oauth_token.'.$this->hashKey();
+        $cached = self::read($this->pool->getItem($key));
+
+        if (null !== $cached && hash_equals($cached->getToken(), $token->getToken())) {
+            $this->pool->deleteItem($key);
+        }
+    }
+
+    /**
+     * Hashes the token endpoint, the client, the type of token and the grant, which tell the tokens of this client apart from any other.
+     *
+     * A bound token goes under its confirmation, sorted by member, so instances bound to a new key never get a token bound to the old one.
+     * Nothing secret goes in, neither the client authentication nor an assertion.
+     */
+    private function hashKey(): string
+    {
+        $url = $this->tokenEndpoint->getUrl();
+        $tokenType = $this->tokenEndpoint->getAccessTokenType();
+        $confirmation = $tokenType instanceof BoundTokenTypeInterface ? $tokenType->getConfirmation() : null;
+
+        if (null !== $confirmation) {
+            ksort($confirmation, \SORT_STRING);
+        }
+
+        return hash('sha256', json_encode([
+            $url,
+            $this->tokenEndpoint->getClientId(),
+            $tokenType->getTokenType(),
+            $confirmation,
+            $this->grant->getGrantType(),
+            $this->grant->getStableParameters($url),
+        ], \JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * Waits a bounded time for the lock, and stops waiting once another instance has stored a token.
+     *
+     * A lock store that fails counts as a lock not acquired, the lock being there to save requests and not to get a token.
+     */
+    private function acquire(LockInterface $lock, string $key): bool
+    {
+        $deadline = microtime(true) + self::LOCK_WAIT;
+
+        try {
+            while (!$lock->acquire()) {
+                if (microtime(true) >= $deadline) {
+                    return false;
+                }
+
+                usleep(self::LOCK_RETRY_DELAY);
+
+                if ($this->pool->hasItem($key)) {
+                    return false;
+                }
+            }
+        } catch (LockExceptionInterface) {
+            return false;
+        }
+
+        return true;
+    }
+
+    /**
+     * Releases the lock, which expires on its own when the store fails to.
+     */
+    private function release(LockInterface $lock): void
+    {
+        try {
+            $lock->release();
+        } catch (LockExceptionInterface) {
+        }
+    }
+
+    /**
+     * Requests a token, and keeps it until its expiration, or the default lifetime when it has none, minus the margin.
+     */
+    private function requestAndKeepToken(CacheItemInterface $item): AccessToken
+    {
+        $token = $this->requestToken();
+
+        $expiresAt = $token->getExpiresAt();
+        $lifetime = null === $expiresAt ? $this->defaultLifetime : $expiresAt->getTimestamp() - ($this->clock?->now() ?? new \DateTimeImmutable())->getTimestamp();
+
+        if (null !== $lifetime && $lifetime > $this->margin) {
+            $this->pool->save($item->set($token)->expiresAfter($lifetime - $this->margin));
+        }
+
+        return $token;
+    }
+
+    /**
+     * Requests a token, and returns it without its refresh token.
+     */
+    private function requestToken(): AccessToken
+    {
+        $token = $this->tokenEndpoint->requestToken($this->grant);
+
+        if (null === $token->getRefreshToken()) {
+            return $token;
+        }
+
+        return new AccessToken($token->getToken(), $token->getTokenType(), $token->getExpiresAt(), $token->getScopes(), null, $token->getExtraParameters());
+    }
+
+    private static function read(CacheItemInterface $item): ?AccessToken
+    {
+        $token = $item->isHit() ? $item->get() : null;
+
+        return $token instanceof AccessToken ? $token : null;
+    }
+}

@@ -63,6 +63,24 @@ final class TokenEndpoint
         $this->accessTokenType = $accessTokenType ?? new BearerTokenType();
     }
 
+    public function getUrl(): string
+    {
+        return $this->url;
+    }
+
+    public function getClientId(): string
+    {
+        return $this->clientId;
+    }
+
+    /**
+     * The type of access token the client asks for, which also presents it to a resource server.
+     */
+    public function getAccessTokenType(): AccessTokenTypeInterface
+    {
+        return $this->accessTokenType;
+    }
+
     /**
      * Requests an access token with a grant.
      *

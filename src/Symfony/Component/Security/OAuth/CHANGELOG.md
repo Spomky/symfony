@@ -10,3 +10,4 @@ CHANGELOG
  * Add `AccessTokenTypeInterface` and its `BearerTokenType` and `DpopTokenType` implementations
  * Add `TokenEndpoint`, which requests an `AccessToken` with a `GrantInterface`, and the `ClientCredentialsGrant` and `JwtBearerGrant` implementations
  * Add `TokenRequestException` and `InvalidTokenResponseException`
+ * Add `TokenProviderInterface` and `TokenProvider`, which keeps the access tokens of a client, without their refresh token, in a cache pool shared by every instance, and `BoundTokenTypeInterface`, which `DpopTokenType` implements

@@ -36,6 +36,11 @@ class DpopTokenTypeTest extends TestCase
         $this->assertSame('DPoP', $this->createTokenType()->getTokenType());
     }
 
+    public function testIsBoundToTheThumbprintOfItsKey()
+    {
+        $this->assertSame(['jkt' => (new JWK(self::JWK))->thumbprint('sha256')], $this->createTokenType()->getConfirmation());
+    }
+
     /**
      * RFC 9449, Section 7.1: a bound token is presented under the "DPoP" scheme, and the
      * proof of that very request travels beside it.

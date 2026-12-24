@@ -27,7 +27,7 @@ use Symfony\Contracts\HttpClient\ResponseInterface;
  *
  * @author Florent Morselli <florent.morselli@spomky-labs.com>
  */
-final class DpopTokenType implements AccessTokenTypeInterface
+final class DpopTokenType implements BoundTokenTypeInterface
 {
     private const TOKEN_TYPE = 'DPoP';
 
@@ -64,6 +64,14 @@ final class DpopTokenType implements AccessTokenTypeInterface
     public function getTokenType(): string
     {
         return self::TOKEN_TYPE;
+    }
+
+    /**
+     * The RFC 7638 thumbprint of the key the tokens are bound to, as the "jkt" member of RFC 9449, Section 6.1.
+     */
+    public function getConfirmation(): array
+    {
+        return ['jkt' => $this->proofFactory->getKeyThumbprint()];
     }
 
     /**

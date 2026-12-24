@@ -17,16 +17,23 @@
     ],
     "require": {
         "php": ">=8.4.1",
+        "psr/cache": "^2.0|^3.0",
         "psr/clock": "^1.0",
         "symfony/http-client-contracts": "^2.5|^3"
     },
     "require-dev": {
+        "symfony/cache": "^7.4|^8.0",
         "symfony/clock": "^7.4|^8.0",
         "symfony/http-client": "^7.4|^8.0",
+        "symfony/lock": "^7.4|^8.0",
         "web-token/jwt-library": "^3.3.2|^4.0"
     },
     "conflict": {
+        "symfony/lock": "<7.4",
         "symfony/security-http": "<8.3"
+    },
+    "suggest": {
+        "symfony/lock": "For TokenProvider to request a token from one instance at a time"
     },
     "autoload": {
         "psr-4": { "Symfony\\Component\\Security\\OAuth\\": "" },
