@@ -45,8 +45,10 @@ use Symfony\Component\Security\OAuth\Grant\GrantInterface;
 use Symfony\Component\Security\OAuth\Grant\JwtBearerGrant;
 use Symfony\Component\Security\OAuth\Grant\RefreshTokenGrant;
 use Symfony\Component\Security\OAuth\Grant\RefreshTokenStoreInterface;
+use Symfony\Component\Security\OAuth\Grant\TokenExchangeGrant;
 use Symfony\Component\Security\OAuth\IssuerProviderInterface;
 use Symfony\Component\Security\OAuth\Tests\Fixtures\RefreshTokenStore;
+use Symfony\Component\Security\OAuth\Tests\Fixtures\TokenSource;
 use Symfony\Component\Security\OAuth\TokenEndpoint;
 use Symfony\Component\Security\OAuth\TokenProvider;
 use Symfony\Contracts\HttpClient\ResponseInterface;
@@ -245,6 +247,7 @@ class TokenProviderTest extends TestCase
     {
         yield 'client_credentials' => [static fn (): GrantInterface => new ClientCredentialsGrant(['read'], ['https://api.example.com/'], ['audience' => 'https://api.example.com'])];
         yield 'jwt-bearer' => [static fn (): GrantInterface => new JwtBearerGrant(new JWK(self::JWK), 'sa@project.iam.gserviceaccount.com', 'user@example.com', ['read'], ['scope' => 'https://www.googleapis.com/auth/gmail.send'], [], 'ES256')];
+        yield 'token-exchange' => [static fn (): GrantInterface => new TokenExchangeGrant(new TokenSource('subject-1'), TokenExchangeGrant::TOKEN_TYPE_JWT, ['read'], ['backend'], [], null, new TokenSource('actor-1'), TokenExchangeGrant::TOKEN_TYPE_ACCESS_TOKEN)];
     }
 
     #[DataProvider('provideProvidersThatMustNotShareATokenWithEachOther')]
@@ -274,6 +277,12 @@ class TokenProviderTest extends TestCase
         yield 'DPoP key' => [[new ClientCredentialsGrant(), 'client-id', self::TOKEN_ENDPOINT, true, null, self::JWK], [new ClientCredentialsGrant(), 'client-id', self::TOKEN_ENDPOINT, true, null, self::OTHER_JWK]];
         yield 'refresh token store' => [[new RefreshTokenGrant(new RefreshTokenStore('alice', 'refresh-1'))], [new RefreshTokenGrant(new RefreshTokenStore('bob', 'refresh-1'))]];
         yield 'DPoP key of a refresh token grant' => [[new RefreshTokenGrant(new RefreshTokenStore('user-42', 'refresh-1')), 'client-id', self::TOKEN_ENDPOINT, true, null, self::JWK], [new RefreshTokenGrant(new RefreshTokenStore('user-42', 'refresh-1')), 'client-id', self::TOKEN_ENDPOINT, true, null, self::OTHER_JWK]];
+        yield 'subject token' => [[self::createTokenExchangeGrant('alice-token')], [self::createTokenExchangeGrant('bob-token')]];
+        yield 'actor token' => [[self::createTokenExchangeGrant('alice-token', 'actor-1')], [self::createTokenExchangeGrant('alice-token', 'actor-2')]];
+        yield 'actor token or none' => [[self::createTokenExchangeGrant('alice-token')], [self::createTokenExchangeGrant('alice-token', 'actor-1')]];
+        yield 'subject token type' => [[new TokenExchangeGrant(new TokenSource('alice-token'), TokenExchangeGrant::TOKEN_TYPE_JWT)], [new TokenExchangeGrant(new TokenSource('alice-token'), TokenExchangeGrant::TOKEN_TYPE_ID_TOKEN)]];
+        yield 'audience of a token exchange' => [[new TokenExchangeGrant(new TokenSource('alice-token'), TokenExchangeGrant::TOKEN_TYPE_JWT, [], ['backend-a'])], [new TokenExchangeGrant(new TokenSource('alice-token'), TokenExchangeGrant::TOKEN_TYPE_JWT, [], ['backend-b'])]];
+        yield 'requested token type' => [[new TokenExchangeGrant(new TokenSource('alice-token'), TokenExchangeGrant::TOKEN_TYPE_JWT)], [new TokenExchangeGrant(new TokenSource('alice-token'), TokenExchangeGrant::TOKEN_TYPE_JWT, [], [], [], TokenExchangeGrant::TOKEN_TYPE_ACCESS_TOKEN)]];
     }
 
     /**
@@ -711,6 +720,7 @@ class TokenProviderTest extends TestCase
     {
         yield 'client_credentials' => [static fn (): GrantInterface => new ClientCredentialsGrant()];
         yield 'refresh_token' => [static fn (): GrantInterface => new RefreshTokenGrant(new RefreshTokenStore('user-42', 'refresh-1'))];
+        yield 'token-exchange' => [static fn (): GrantInterface => new TokenExchangeGrant(new TokenSource('subject-1'), TokenExchangeGrant::TOKEN_TYPE_ACCESS_TOKEN, [], [], [], TokenExchangeGrant::TOKEN_TYPE_REFRESH_TOKEN)];
     }
 
     /**
@@ -732,6 +742,29 @@ class TokenProviderTest extends TestCase
         $this->assertSame('access-2', $second->getAccessToken()->getToken());
         $this->assertSame(['refresh-1', 'refresh-2'], array_column($this->bodies, 'refresh_token'));
         $this->assertSame(['refresh-2', 'refresh-3'], $store->saved);
+    }
+
+    /**
+     * A Kubernetes service account token rotates in its file, which a long-running worker reads anew.
+     */
+    #[DataProvider('provideLocks')]
+    public function testATokenExchangeWhoseSourceGivesANewTokenMakesANewExchange(bool $withLock)
+    {
+        $pool = $this->createPool();
+        $subject = new TokenSource('service-account-token-1');
+        $grant = new TokenExchangeGrant($subject, TokenExchangeGrant::TOKEN_TYPE_JWT, [], ['backend']);
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1'), self::tokenResponse('access-2')), $grant, $pool, $withLock ? new LockFactory(new InMemoryStore()) : null, 60, $this->clock);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+
+        $subject->token = 'service-account-token-2';
+
+        $this->assertSame('access-2', $provider->getAccessToken()->getToken());
+        $this->assertSame('access-2', $provider->getAccessToken()->getToken());
+        $this->assertSame(['service-account-token-1', 'service-account-token-2'], array_column($this->bodies, 'subject_token'));
+        $this->assertCount(2, self::getKeptTokens($pool));
+        $this->assertStringNotContainsString('service-account-token', implode(' ', array_keys($pool->getValues())).serialize($pool->getValues()));
     }
 
     #[RequiresPhpExtension('sodium')]
@@ -880,6 +913,11 @@ class TokenProviderTest extends TestCase
     private static function createJwtBearerGrant(string $subject, string $issuer = 'sa@project.iam.gserviceaccount.com', array $claims = [], ?IssuerProviderInterface $audience = null): JwtBearerGrant
     {
         return new JwtBearerGrant(new JWK(self::JWK), $issuer, $subject, [], $claims, [], 'ES256', 60, null, $audience);
+    }
+
+    private static function createTokenExchangeGrant(string $subjectToken, ?string $actorToken = null): TokenExchangeGrant
+    {
+        return new TokenExchangeGrant(new TokenSource($subjectToken), TokenExchangeGrant::TOKEN_TYPE_JWT, [], [], [], null, null === $actorToken ? null : new TokenSource($actorToken), null === $actorToken ? null : TokenExchangeGrant::TOKEN_TYPE_JWT);
     }
 
     private static function createGrant(string $grantType): GrantInterface

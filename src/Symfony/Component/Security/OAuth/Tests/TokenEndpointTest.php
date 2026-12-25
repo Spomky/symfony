@@ -41,7 +41,9 @@ use Symfony\Component\Security\OAuth\Grant\DeviceCodeGrant;
 use Symfony\Component\Security\OAuth\Grant\GrantInterface;
 use Symfony\Component\Security\OAuth\Grant\JwtBearerGrant;
 use Symfony\Component\Security\OAuth\Grant\RefreshTokenGrant;
+use Symfony\Component\Security\OAuth\Grant\TokenExchangeGrant;
 use Symfony\Component\Security\OAuth\Tests\Fixtures\RefreshTokenStore;
+use Symfony\Component\Security\OAuth\Tests\Fixtures\TokenSource;
 use Symfony\Component\Security\OAuth\TokenEndpoint;
 use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
@@ -1125,12 +1127,255 @@ class TokenEndpointTest extends TestCase
         $this->assertSame(['id_token' => 'eyJ0eXAiOiJKV1QiLCJhbGciOiJub25lIn0.eyJhdWQiOiIyZDRkMTFhMi1mODE0LTQ2YTctOD...'], $token->getExtraParameters());
     }
 
+    public function testSendsEveryParameterOfATokenExchange()
+    {
+        $grant = new TokenExchangeGrant(
+            new TokenSource('subject-1'),
+            TokenExchangeGrant::TOKEN_TYPE_ACCESS_TOKEN,
+            ['read', 'write'],
+            ['backend', 'urn:example:cooperation-context'],
+            ['https://a.example.com/', 'urn:example:b'],
+            TokenExchangeGrant::TOKEN_TYPE_JWT,
+            new TokenSource('actor-1'),
+            TokenExchangeGrant::TOKEN_TYPE_ID_TOKEN,
+            ['tenant' => 'acme'],
+        );
+
+        $this->createEndpoint(new JsonMockResponse(['access_token' => 'access-123', 'issued_token_type' => TokenExchangeGrant::TOKEN_TYPE_JWT, 'token_type' => 'Bearer']))->requestToken($grant);
+
+        $this->assertSame('grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&client_id=client-id'
+            .'&subject_token=subject-1&subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token'
+            .'&actor_token=actor-1&actor_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aid_token'
+            .'&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Ajwt&scope=read+write'
+            .'&audience=backend&audience=urn%3Aexample%3Acooperation-context'
+            .'&resource=https%3A%2F%2Fa.example.com%2F&resource=urn%3Aexample%3Ab&tenant=acme', $this->requests[0]['options']['body']);
+        $this->assertSame('Basic '.base64_encode('client-id:client-secret'), $this->sentHeader(0, 'Authorization'));
+    }
+
+    public function testATokenExchangeReadsEachSourceOnceForEachRequest()
+    {
+        $subject = new TokenSource('subject-1');
+        $actor = new TokenSource('actor-1');
+        $grant = new TokenExchangeGrant($subject, TokenExchangeGrant::TOKEN_TYPE_JWT, [], [], [], null, $actor, TokenExchangeGrant::TOKEN_TYPE_JWT);
+        $endpoint = $this->createEndpoint(new JsonMockResponse(['access_token' => 'access-1']), new JsonMockResponse(['access_token' => 'access-2']));
+
+        $endpoint->requestToken($grant);
+        $this->assertSame([1, 1], [$subject->reads, $actor->reads]);
+
+        $subject->token = 'subject-2';
+        $actor->token = 'actor-2';
+        $endpoint->requestToken($grant);
+
+        $this->assertSame([2, 2], [$subject->reads, $actor->reads]);
+        $bodies = [self::parseForm($this->requests[0]['options']['body']), self::parseForm($this->requests[1]['options']['body'])];
+        $this->assertSame([['subject-1', 'actor-1'], ['subject-2', 'actor-2']], [[$bodies[0]['subject_token'], $bodies[0]['actor_token']], [$bodies[1]['subject_token'], $bodies[1]['actor_token']]]);
+    }
+
+    public function testATokenExchangeSentAgainForANonceReadsTheSourcesAgain()
+    {
+        $subject = new TokenSource('subject-1');
+        $actor = new TokenSource('actor-1');
+        $endpoint = $this->createDpopEndpoint(
+            new JsonMockResponse(['error' => 'use_dpop_nonce'], ['http_code' => 400, 'response_headers' => ['DPoP-Nonce' => 'nonce-1']]),
+            new JsonMockResponse(['access_token' => 'access-123', 'token_type' => 'DPoP']),
+        );
+
+        $endpoint->requestToken(new TokenExchangeGrant($subject, TokenExchangeGrant::TOKEN_TYPE_JWT, [], [], [], null, $actor, TokenExchangeGrant::TOKEN_TYPE_JWT));
+
+        $this->assertCount(2, $this->requests);
+        $this->assertSame([2, 2], [$subject->reads, $actor->reads]);
+    }
+
+    /**
+     * The responses of RFC 8693, Appendix A.2.4, and of Keycloak to a request for an ID token, which name no access token type.
+     */
+    #[DataProvider('provideExchangesForATokenThatIsNoAccessToken')]
+    public function testAnExchangeForATokenThatIsNoAccessTokenIsRefused(array $tokenResponse, bool $dpop, string $message)
+    {
+        $response = new JsonMockResponse($tokenResponse);
+        $endpoint = $dpop ? $this->createDpopEndpoint($response) : $this->createEndpoint($response);
+
+        try {
+            $endpoint->requestToken(new TokenExchangeGrant(new TokenSource('subject-1'), TokenExchangeGrant::TOKEN_TYPE_ACCESS_TOKEN, [], [], [], $tokenResponse['issued_token_type']));
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', InvalidTokenResponseException::class));
+        } catch (InvalidTokenResponseException $e) {
+            $this->assertStringContainsString($message, $e->getMessage());
+            $this->assertSame(200, $e->getResponse()?->getStatusCode());
+        }
+
+        $this->assertCount(1, $this->requests);
+    }
+
+    public static function provideExchangesForATokenThatIsNoAccessToken(): iterable
+    {
+        $responses = [
+            'a JWT, RFC 8693' => [
+                'access_token' => 'eyJhbGciOiJFUzI1NiIsImtpZCI6IjcyIn0.eyJhdWQiOiJ1cm46ZXhhbXBsZTpjb29wZXJhdGlvbi1jb250ZXh0IiwiaXNzIjoiaHR0cHM6Ly9hcy5leGFtcGxlLmNvbSIsImV4cCI6MTQ0MTkxMzYxMCwic2NvcGUiOiJzdGF0dXMgZmVlZCIsInN1YiI6InVzZXJAZXhhbXBsZS5uZXQiLCJhY3QiOnsic3ViIjoiYWRtaW5AZXhhbXBsZS5uZXQifX0.3paKl9UySKYB5ng6_cUtQ2qlO8Rc_y7Mea7IwEXTcYbNdwG9-G1EKCFe5fW3H0hwX-MSZ49Wpcb1SiAZaOQBtw',
+                'issued_token_type' => 'urn:ietf:params:oauth:token-type:jwt',
+                'token_type' => 'N_A',
+                'expires_in' => 3600,
+            ],
+            'an ID token, Keycloak' => [
+                'access_token' => 'eyJhbGciOiJSUzI1NiIsIn...',
+                'expires_in' => 300,
+                'token_type' => 'N_A',
+                'issued_token_type' => 'urn:ietf:params:oauth:token-type:id_token',
+                'session_state' => '287f3c57-32b8-4c0f-8b00-8c7db231d701',
+                'scope' => 'default-scope1',
+                'refresh_expires_in' => 0,
+                'not-before-policy' => 0,
+            ],
+        ];
+
+        foreach ($responses as $name => $tokenResponse) {
+            yield $name.', bearer' => [$tokenResponse, false, 'issued an access token of the "N_A" type, which this client cannot use'];
+            yield $name.', DPoP' => [$tokenResponse, true, 'with a "token_type" of "N_A", so it did not bind the access token to the key of this client'];
+        }
+    }
+
+    /**
+     * The request and the response of RFC 8693, Section 2.3, a resource server trading the access token it received for one meant for a backend.
+     */
+    public function testTheTokenExchangeOfRfc8693()
+    {
+        $clock = new MockClock('2026-12-25 10:00:00 UTC');
+        $accessToken = 'eyJhbGciOiJFUzI1NiIsImtpZCI6IjllciJ9.eyJhdWQiOiJodHRwczovL2JhY2tlbmQuZXhhbXBsZS5jb20iLCJpc3MiOiJodHRwczovL2FzLmV4YW1wbGUuY29tIiwiZXhwIjoxNDQxOTE3NTkzLCJpYXQiOjE0NDE5MTc1MzMsInN1YiI6ImJkY0BleGFtcGxlLmNvbSIsInNjb3BlIjoiYXBpIn0.40y3ZgQedw6rxf59WlwHDD9jryFOr0_Wh3CGozQBihNBhnXEQgU85AI9x3KmsPottVMLPIWvmDCMy5-kdXjwhw';
+        $endpoint = new TokenEndpoint($this->createHttpClient(new JsonMockResponse([
+            'access_token' => $accessToken,
+            'issued_token_type' => 'urn:ietf:params:oauth:token-type:access_token',
+            'token_type' => 'Bearer',
+            'expires_in' => 60,
+        ])), 'https://as.example.com/as/token.oauth2', 'rs08', new ClientSecretBasic('long-secure-random-secret'), null, [], $clock);
+
+        $token = $endpoint->requestToken(new TokenExchangeGrant(new TokenSource('accVkjcJyb4BWCxGsndESCJQbdFMogUC5PbRDqceLTC'), TokenExchangeGrant::TOKEN_TYPE_ACCESS_TOKEN, [], [], ['https://backend.example.com/api']));
+
+        $this->assertSame('https://as.example.com/as/token.oauth2', $this->requests[0]['url']);
+        $this->assertSame('Basic cnMwODpsb25nLXNlY3VyZS1yYW5kb20tc2VjcmV0', $this->sentHeader(0, 'Authorization'));
+        $this->assertSame([
+            'grant_type' => 'urn:ietf:params:oauth:grant-type:token-exchange',
+            'client_id' => 'rs08',
+            'subject_token' => 'accVkjcJyb4BWCxGsndESCJQbdFMogUC5PbRDqceLTC',
+            'subject_token_type' => 'urn:ietf:params:oauth:token-type:access_token',
+            'resource' => 'https://backend.example.com/api',
+        ], self::parseForm($this->requests[0]['options']['body']));
+        $this->assertSame($accessToken, $token->getToken());
+        $this->assertSame('Bearer', $token->getTokenType());
+        $this->assertEquals(new \DateTimeImmutable('2026-12-25 10:01:00 UTC'), $token->getExpiresAt());
+        $this->assertSame(['issued_token_type' => 'urn:ietf:params:oauth:token-type:access_token'], $token->getExtraParameters());
+    }
+
+    /**
+     * The request and the response of https://docs.cloud.google.com/iam/docs/workforce-obtaining-short-lived-credentials, with the audience of a workload identity pool from https://docs.cloud.google.com/iam/docs/reference/sts/rest/v1/TopLevel/token.
+     * The Security Token Service authenticates no client, and refuses an Authorization header; the "client_id" TokenEndpoint always sends is not in Google's request.
+     */
+    public function testTheExchangeOfGoogleSecurityTokenService()
+    {
+        $clock = new MockClock('2026-12-25 10:00:00 UTC');
+        $endpoint = new TokenEndpoint($this->createHttpClient(new JsonMockResponse([
+            'access_token' => 'ya29.dr.AaT61Tc6Ntv1ktbGkaQ9U_MQfiQw...',
+            'issued_token_type' => 'urn:ietf:params:oauth:token-type:access_token',
+            'token_type' => 'Bearer',
+            'expires_in' => 3600,
+        ])), 'https://sts.googleapis.com/v1/token', 'client-id', new NoClientAuthentication(), null, [], $clock);
+        $grant = new TokenExchangeGrant(
+            new TokenSource('eyJhbGciOiJSUzI1NiIsImtpZCI6Imt1YmVybmV0ZXMifQ.service-account-token'),
+            TokenExchangeGrant::TOKEN_TYPE_JWT,
+            ['https://www.googleapis.com/auth/cloud-platform'],
+            ['//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/my-pool/providers/my-provider'],
+            [],
+            TokenExchangeGrant::TOKEN_TYPE_ACCESS_TOKEN,
+        );
+
+        $token = $endpoint->requestToken($grant);
+
+        $this->assertSame('https://sts.googleapis.com/v1/token', $this->requests[0]['url']);
+        $this->assertNull($this->sentHeader(0, 'Authorization'));
+        $this->assertSame([
+            'grant_type' => 'urn:ietf:params:oauth:grant-type:token-exchange',
+            'client_id' => 'client-id',
+            'subject_token' => 'eyJhbGciOiJSUzI1NiIsImtpZCI6Imt1YmVybmV0ZXMifQ.service-account-token',
+            'subject_token_type' => 'urn:ietf:params:oauth:token-type:jwt',
+            'requested_token_type' => 'urn:ietf:params:oauth:token-type:access_token',
+            'scope' => 'https://www.googleapis.com/auth/cloud-platform',
+            'audience' => '//iam.googleapis.com/projects/123456789012/locations/global/workloadIdentityPools/my-pool/providers/my-provider',
+        ], self::parseForm($this->requests[0]['options']['body']));
+        $this->assertSame('ya29.dr.AaT61Tc6Ntv1ktbGkaQ9U_MQfiQw...', $token->getToken());
+        $this->assertSame(['https://www.googleapis.com/auth/cloud-platform'], $token->getScopes());
+        $this->assertEquals(new \DateTimeImmutable('2026-12-25 11:00:00 UTC'), $token->getExpiresAt());
+        $this->assertSame(['issued_token_type' => 'urn:ietf:params:oauth:token-type:access_token'], $token->getExtraParameters());
+    }
+
+    /**
+     * The request and the response of the standard token exchange of https://www.keycloak.org/securing-apps/token-exchange, with the two audiences the page shows how to send.
+     */
+    public function testTheStandardTokenExchangeOfKeycloak()
+    {
+        $endpoint = new TokenEndpoint($this->createHttpClient(new JsonMockResponse([
+            'access_token' => 'eyJhbGciOiJSUzI1NiIsIn...',
+            'expires_in' => 300,
+            'token_type' => 'Bearer',
+            'issued_token_type' => 'urn:ietf:params:oauth:token-type:access_token',
+            'session_state' => '287f3c57-32b8-4c0f-8b00-8c7db231d701',
+            'scope' => 'default-scope1',
+            'refresh_expires_in' => 0,
+            'not-before-policy' => 0,
+        ])), 'https://keycloak.example.com/realms/test/protocol/openid-connect/token', 'requester-client', new ClientSecretBasic('password'));
+        $grant = new TokenExchangeGrant(new TokenSource('subject-token'), TokenExchangeGrant::TOKEN_TYPE_ACCESS_TOKEN, [], ['target-client1', 'target-client2'], [], TokenExchangeGrant::TOKEN_TYPE_ACCESS_TOKEN);
+
+        $token = $endpoint->requestToken($grant);
+
+        $this->assertSame('Basic cmVxdWVzdGVyLWNsaWVudDpwYXNzd29yZA==', $this->sentHeader(0, 'Authorization'));
+        $this->assertSame('grant_type=urn%3Aietf%3Aparams%3Aoauth%3Agrant-type%3Atoken-exchange&client_id=requester-client&subject_token=subject-token'
+            .'&subject_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token&requested_token_type=urn%3Aietf%3Aparams%3Aoauth%3Atoken-type%3Aaccess_token'
+            .'&audience=target-client1&audience=target-client2', $this->requests[0]['options']['body']);
+        $this->assertSame('eyJhbGciOiJSUzI1NiIsIn...', $token->getToken());
+        $this->assertSame(['default-scope1'], $token->getScopes());
+        $this->assertNull($token->getRefreshToken());
+        $this->assertSame([
+            'issued_token_type' => 'urn:ietf:params:oauth:token-type:access_token',
+            'session_state' => '287f3c57-32b8-4c0f-8b00-8c7db231d701',
+            'refresh_expires_in' => 0,
+            'not-before-policy' => 0,
+        ], $token->getExtraParameters());
+    }
+
+    /**
+     * The request of the delegation of https://www.keycloak.org/securing-apps/token-exchange, a preview feature; the page shows no response, so this one is the standard one, without refresh token as the page says.
+     */
+    public function testTheDelegationOfKeycloak()
+    {
+        $endpoint = new TokenEndpoint($this->createHttpClient(new JsonMockResponse([
+            'access_token' => 'eyJhbGciOiJSUzI1NiIsIn...',
+            'expires_in' => 300,
+            'token_type' => 'Bearer',
+            'issued_token_type' => 'urn:ietf:params:oauth:token-type:access_token',
+            'scope' => 'default-scope1',
+        ])), 'https://keycloak.example.com/realms/myrealm/protocol/openid-connect/token', 'actor-app', new ClientSecretPost('XXXXX'));
+        $grant = new TokenExchangeGrant(new TokenSource('eyJhbGci[...redacted...]'), TokenExchangeGrant::TOKEN_TYPE_ACCESS_TOKEN, [], [], [], null, new TokenSource('eyJhbGci[...actor...]'), TokenExchangeGrant::TOKEN_TYPE_ACCESS_TOKEN);
+
+        $token = $endpoint->requestToken($grant);
+
+        $this->assertSame([
+            'grant_type' => 'urn:ietf:params:oauth:grant-type:token-exchange',
+            'client_id' => 'actor-app',
+            'subject_token' => 'eyJhbGci[...redacted...]',
+            'subject_token_type' => 'urn:ietf:params:oauth:token-type:access_token',
+            'actor_token' => 'eyJhbGci[...actor...]',
+            'actor_token_type' => 'urn:ietf:params:oauth:token-type:access_token',
+            'client_secret' => 'XXXXX',
+        ], self::parseForm($this->requests[0]['options']['body']));
+        $this->assertNull($this->sentHeader(0, 'Authorization'));
+        $this->assertSame('eyJhbGciOiJSUzI1NiIsIn...', $token->getToken());
+        $this->assertNull($token->getRefreshToken());
+    }
+
     public static function provideGrants(): iterable
     {
         yield 'client_credentials' => [new ClientCredentialsGrant()];
         yield 'jwt-bearer' => [new JwtBearerGrant(new JWK(self::JWK), 'issuer', null, [], [], [], 'ES256')];
         yield 'refresh_token' => [new RefreshTokenGrant(new RefreshTokenStore('user-42', 'refresh-1'))];
         yield 'device_code' => [new DeviceCodeGrant('device-code-1')];
+        yield 'token-exchange' => [new TokenExchangeGrant(new TokenSource('subject-1'), TokenExchangeGrant::TOKEN_TYPE_JWT, [], [], [], null, new TokenSource('actor-1'), TokenExchangeGrant::TOKEN_TYPE_ACCESS_TOKEN)];
     }
 
     private function createEndpoint(MockResponse ...$responses): TokenEndpoint

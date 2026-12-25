@@ -15,3 +15,4 @@ CHANGELOG
  * Add `SecurityOAuthBundle` and its `security_oauth` configuration, which declares OAuth clients and the HTTP clients presenting their access tokens, and `AccessTokenTypeFactoryInterface`, `ClientAuthenticationFactoryInterface` and `GrantFactoryInterface`, autoconfigured with the `security_oauth.access_token_type_factory`, `security_oauth.client_authentication_factory` and `security_oauth.grant_factory` tags
  * Add `RefreshTokenGrant`, which presents the refresh token of a `RefreshTokenStoreInterface`, where `TokenProvider` saves the one the server issues in its place
  * Add `TokenEndpoint::requestDeviceAuthorization()`, which returns a `DeviceAuthorization`, and `DeviceCodeGrant`, for the device authorization grant of RFC 8628
+ * Add `TokenExchangeGrant`, for the token exchange grant of RFC 8693, which reads its subject token and its actor token from a `TokenSourceInterface` for each request
