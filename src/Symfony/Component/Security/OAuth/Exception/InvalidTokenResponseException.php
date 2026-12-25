@@ -11,6 +11,8 @@
 
 namespace Symfony\Component\Security\OAuth\Exception;
 
+use Symfony\Contracts\HttpClient\ResponseInterface;
+
 /**
  * Thrown when a token response holds no access token the client can use.
  *
@@ -18,4 +20,19 @@ namespace Symfony\Component\Security\OAuth\Exception;
  */
 class InvalidTokenResponseException extends \RuntimeException implements ExceptionInterface
 {
+    public function __construct(
+        string $message,
+        private readonly ?ResponseInterface $response = null,
+        ?\Throwable $previous = null,
+    ) {
+        parent::__construct($message, 0, $previous);
+    }
+
+    /**
+     * The response of the token endpoint, or null when none was received.
+     */
+    public function getResponse(): ?ResponseInterface
+    {
+        return $this->response;
+    }
 }

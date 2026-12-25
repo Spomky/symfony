@@ -13,6 +13,7 @@ namespace Symfony\Component\Security\OAuth\Tests\Exception;
 
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\HttpClient\Response\MockResponse;
 use Symfony\Component\Security\OAuth\Exception\ExceptionInterface;
 use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException;
 use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
@@ -57,5 +58,25 @@ class ExceptionTest extends TestCase
         $this->assertNull($exception->getError());
         $this->assertNull($exception->getErrorDescription());
         $this->assertNull($exception->getPrevious());
+        $this->assertNull($exception->getResponse());
+    }
+
+    public function testATokenRequestExceptionCarriesTheResponse()
+    {
+        $response = new MockResponse();
+
+        $this->assertSame($response, (new TokenRequestException('message', null, null, null, $response))->getResponse());
+    }
+
+    public function testAnInvalidTokenResponseExceptionCarriesTheResponse()
+    {
+        $previous = new \RuntimeException('previous');
+        $response = new MockResponse();
+        $exception = new InvalidTokenResponseException('message', $response, $previous);
+
+        $this->assertSame('message', $exception->getMessage());
+        $this->assertSame($response, $exception->getResponse());
+        $this->assertSame($previous, $exception->getPrevious());
+        $this->assertNull((new InvalidTokenResponseException('message'))->getResponse());
     }
 }

@@ -11,6 +11,8 @@
 
 namespace Symfony\Component\Security\OAuth\Exception;
 
+use Symfony\Contracts\HttpClient\ResponseInterface;
+
 /**
  * Thrown when the token endpoint issues no token.
  *
@@ -27,6 +29,7 @@ class TokenRequestException extends \RuntimeException implements ExceptionInterf
         private readonly ?string $error = null,
         private readonly ?string $errorDescription = null,
         ?\Throwable $previous = null,
+        private readonly ?ResponseInterface $response = null,
     ) {
         parent::__construct($message, 0, $previous);
     }
@@ -45,5 +48,13 @@ class TokenRequestException extends \RuntimeException implements ExceptionInterf
     public function getErrorDescription(): ?string
     {
         return $this->errorDescription;
+    }
+
+    /**
+     * The response of the token endpoint, or null when none was received.
+     */
+    public function getResponse(): ?ResponseInterface
+    {
+        return $this->response;
     }
 }

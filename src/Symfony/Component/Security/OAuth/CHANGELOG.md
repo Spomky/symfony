@@ -9,7 +9,7 @@ CHANGELOG
  * Add `IssuerProviderInterface`, for `PrivateKeyJwt` and `ClientSecretJwt` to name the issuer as the audience of their assertion
  * Add `AccessTokenTypeInterface` and its `BearerTokenType` and `DpopTokenType` implementations
  * Add `TokenEndpoint`, which requests an `AccessToken` with a `GrantInterface`, and the `ClientCredentialsGrant` and `JwtBearerGrant` implementations
- * Add `TokenRequestException` and `InvalidTokenResponseException`
+ * Add `TokenRequestException` and `InvalidTokenResponseException`, which carry the response of the token endpoint
  * Add `TokenProviderInterface` and `TokenProvider`, which keeps the access tokens of a client, without their refresh token, in a cache pool shared by every instance, and `BoundTokenTypeInterface`, which `DpopTokenType` implements
  * Add `AccessTokenHttpClient`, which presents the access token of a `TokenProviderInterface` on the requests made under a base URI
  * Add `SecurityOAuthBundle` and its `security_oauth` configuration, which declares OAuth clients and the HTTP clients presenting their access tokens, and `AccessTokenTypeFactoryInterface`, `ClientAuthenticationFactoryInterface` and `GrantFactoryInterface`, autoconfigured with the `security_oauth.access_token_type_factory`, `security_oauth.client_authentication_factory` and `security_oauth.grant_factory` tags

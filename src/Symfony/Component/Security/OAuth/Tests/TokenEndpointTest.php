@@ -16,6 +16,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Clock\MockClock;
+use Symfony\Component\HttpClient\Exception\TransportException as HttpClientTransportException;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\JsonMockResponse;
 use Symfony\Component\HttpClient\Response\MockResponse;
@@ -309,6 +310,18 @@ class TokenEndpointTest extends TestCase
         $this->createDpopEndpoint(new JsonMockResponse(['access_token' => 'access-123', 'token_type' => 'Bearer']))->requestToken($grant);
     }
 
+    public function testARefusalOfTheTokenTypeCarriesTheResponse()
+    {
+        try {
+            $this->createEndpoint(new JsonMockResponse(['access_token' => 'access-123', 'token_type' => 'DPoP']))->requestToken(new ClientCredentialsGrant());
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', InvalidTokenResponseException::class));
+        } catch (InvalidTokenResponseException $e) {
+            $this->assertStringContainsString('issued an access token of the "DPoP" type, which this client cannot use', $e->getMessage());
+            $this->assertSame(200, $e->getResponse()?->getStatusCode());
+            $this->assertInstanceOf(InvalidTokenResponseException::class, $e->getPrevious());
+        }
+    }
+
     #[DataProvider('provideGrants')]
     public function testATokenOfAnotherTypeIsRefusedByAClientPresentingBearerTokens(GrantInterface $grant)
     {
@@ -342,6 +355,7 @@ class TokenEndpointTest extends TestCase
             $this->assertSame($error, $e->getError());
             $this->assertSame('Something went wrong.', $e->getErrorDescription());
             $this->assertSame(\sprintf('The token endpoint "%s" refused the request with the "%s" error: "Something went wrong.".', self::TOKEN_ENDPOINT, $error), $e->getMessage());
+            $this->assertSame($statusCode, $e->getResponse()?->getStatusCode());
         }
     }
 
@@ -395,6 +409,7 @@ class TokenEndpointTest extends TestCase
             $this->assertNull($e->getError());
             $this->assertNull($e->getErrorDescription());
             $this->assertSame($message, $e->getMessage());
+            $this->assertSame($response->getInfo('http_code'), $e->getResponse()?->getStatusCode());
         }
 
         $this->assertCount(1, $this->requests);
@@ -419,16 +434,33 @@ class TokenEndpointTest extends TestCase
             $this->assertNull($e->getError());
             $this->assertInstanceOf(TransportExceptionInterface::class, $e->getPrevious());
             $this->assertStringStartsWith('The token request to "https://as.example.com/token" failed: "Could not resolve host', $e->getMessage());
+            $this->assertNotNull($e->getResponse());
+        }
+    }
+
+    public function testARequestTheHttpClientRefusesToSendCarriesNoResponse()
+    {
+        $endpoint = new TokenEndpoint(new MockHttpClient(static fn (): never => throw new HttpClientTransportException('Unsupported option.')), self::TOKEN_ENDPOINT, 'client-id', new ClientSecretBasic('client-secret'));
+
+        try {
+            $endpoint->requestToken(new ClientCredentialsGrant());
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', TokenRequestException::class));
+        } catch (TokenRequestException $e) {
+            $this->assertInstanceOf(HttpClientTransportException::class, $e->getPrevious());
+            $this->assertNull($e->getResponse());
         }
     }
 
     #[DataProvider('provideMalformedResponses')]
     public function testAResponseHoldingNoUsableTokenIsRefused(GrantInterface $grant, MockResponse $response, string $message)
     {
-        $this->expectException(InvalidTokenResponseException::class);
-        $this->expectExceptionMessage($message);
-
-        $this->createEndpoint($response)->requestToken($grant);
+        try {
+            $this->createEndpoint($response)->requestToken($grant);
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', InvalidTokenResponseException::class));
+        } catch (InvalidTokenResponseException $e) {
+            $this->assertSame($message, $e->getMessage());
+            $this->assertSame(200, $e->getResponse()?->getStatusCode());
+        }
     }
 
     public static function provideMalformedResponses(): iterable
@@ -478,10 +510,13 @@ class TokenEndpointTest extends TestCase
     #[DataProvider('provideInvalidExpiresIn')]
     public function testAnInvalidExpiresInIsRefused(GrantInterface $grant, mixed $expiresIn)
     {
-        $this->expectException(InvalidTokenResponseException::class);
-        $this->expectExceptionMessage('The token endpoint "https://as.example.com/token" answered an "expires_in" that is not a number of seconds.');
-
-        $this->createEndpoint(new JsonMockResponse(['access_token' => 'access-123', 'expires_in' => $expiresIn]))->requestToken($grant);
+        try {
+            $this->createEndpoint(new JsonMockResponse(['access_token' => 'access-123', 'expires_in' => $expiresIn]))->requestToken($grant);
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', InvalidTokenResponseException::class));
+        } catch (InvalidTokenResponseException $e) {
+            $this->assertSame('The token endpoint "https://as.example.com/token" answered an "expires_in" that is not a number of seconds.', $e->getMessage());
+            $this->assertSame(200, $e->getResponse()?->getStatusCode());
+        }
     }
 
     public static function provideInvalidExpiresIn(): iterable

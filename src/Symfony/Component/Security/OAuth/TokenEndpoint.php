@@ -87,6 +87,7 @@ final class TokenEndpoint
      * The expiration is counted from before the request, so that it never comes after the one the server meant.
      * The scopes are the ones the response names, or the ones the request asked for when it names none (RFC 6749, Section 5.1).
      * A response naming an error is an error whatever its status code, as some servers answer errors with a 200.
+     * An exception carries the response it was read from, if one was received.
      *
      * @throws TokenRequestException         When the server issued no token
      * @throws InvalidTokenResponseException When the response holds no token the client can use
@@ -95,6 +96,7 @@ final class TokenEndpoint
     {
         $now = $this->clock?->now() ?? new \DateTimeImmutable();
         $requestedScope = null;
+        $response = null;
 
         try {
             $response = $this->send($this->url, function () use ($grant, &$requestedScope): array {
@@ -107,7 +109,7 @@ final class TokenEndpoint
             $statusCode = $response->getStatusCode();
             $tokenResponse = self::decode($response);
         } catch (HttpClientExceptionInterface $e) {
-            throw new TokenRequestException(\sprintf('The token request to "%s" failed: "%s".', $this->url, $e->getMessage()), null, null, $e);
+            throw new TokenRequestException(\sprintf('The token request to "%s" failed: "%s".', $this->url, $e->getMessage()), null, null, $e, $response);
         }
 
         if (\is_string($error = $tokenResponse['error'] ?? null)) {
@@ -116,37 +118,41 @@ final class TokenEndpoint
                 ? \sprintf('The token endpoint "%s" refused the request with the "%s" error.', $this->url, $error)
                 : \sprintf('The token endpoint "%s" refused the request with the "%s" error: "%s".', $this->url, $error, $description);
 
-            throw new TokenRequestException($message, $error, $description);
+            throw new TokenRequestException($message, $error, $description, null, $response);
         }
 
         if (200 > $statusCode || 300 <= $statusCode) {
-            throw new TokenRequestException(\sprintf('The token endpoint "%s" answered with the HTTP status code %d and no OAuth 2.0 error.', $this->url, $statusCode));
+            throw new TokenRequestException(\sprintf('The token endpoint "%s" answered with the HTTP status code %d and no OAuth 2.0 error.', $this->url, $statusCode), null, null, null, $response);
         }
 
         if (null === $tokenResponse) {
-            throw new InvalidTokenResponseException(\sprintf('The token endpoint "%s" did not answer a JSON object.', $this->url));
+            throw new InvalidTokenResponseException(\sprintf('The token endpoint "%s" did not answer a JSON object.', $this->url), $response);
         }
 
         if (!\is_string($accessToken = $tokenResponse['access_token'] ?? null) || '' === $accessToken) {
-            throw new InvalidTokenResponseException(\sprintf('The token endpoint "%s" answered without an "access_token".', $this->url));
+            throw new InvalidTokenResponseException(\sprintf('The token endpoint "%s" answered without an "access_token".', $this->url), $response);
         }
 
-        $this->accessTokenType->checkTokenResponse($tokenResponse);
+        try {
+            $this->accessTokenType->checkTokenResponse($tokenResponse);
+        } catch (InvalidTokenResponseException $e) {
+            throw new InvalidTokenResponseException($e->getMessage(), $response, $e);
+        }
 
         $scope = $tokenResponse['scope'] ?? $requestedScope;
         if (null !== $scope && !\is_string($scope)) {
-            throw new InvalidTokenResponseException(\sprintf('The token endpoint "%s" answered a "scope" of the "%s" type instead of a string.', $this->url, get_debug_type($scope)));
+            throw new InvalidTokenResponseException(\sprintf('The token endpoint "%s" answered a "scope" of the "%s" type instead of a string.', $this->url, get_debug_type($scope)), $response);
         }
 
         $refreshToken = $tokenResponse['refresh_token'] ?? null;
         if (null !== $refreshToken && (!\is_string($refreshToken) || '' === $refreshToken)) {
-            throw new InvalidTokenResponseException(\sprintf('The token endpoint "%s" answered a "refresh_token" that is not a non-empty string.', $this->url));
+            throw new InvalidTokenResponseException(\sprintf('The token endpoint "%s" answered a "refresh_token" that is not a non-empty string.', $this->url), $response);
         }
 
         return new AccessToken(
             $accessToken,
             $this->accessTokenType->getTokenType(),
-            $this->expiresAt($tokenResponse['expires_in'] ?? null, $now),
+            $this->expiresAt($tokenResponse['expires_in'] ?? null, $now, $response),
             null === $scope ? [] : array_values(array_filter(explode(' ', $scope), static fn (string $scope): bool => '' !== $scope)),
             $refreshToken,
             array_diff_key($tokenResponse, array_flip(self::TOKEN_RESPONSE_PARAMETERS)),
@@ -217,7 +223,7 @@ final class TokenEndpoint
     /**
      * Reads "expires_in", the lifetime of the token in seconds, as an integer or a string of digits.
      */
-    private function expiresAt(mixed $expiresIn, \DateTimeImmutable $now): ?\DateTimeImmutable
+    private function expiresAt(mixed $expiresIn, \DateTimeImmutable $now, ResponseInterface $response): ?\DateTimeImmutable
     {
         if (null === $expiresIn) {
             return null;
@@ -234,7 +240,7 @@ final class TokenEndpoint
         } catch (\DateMalformedIntervalStringException) {
         }
 
-        throw new InvalidTokenResponseException(\sprintf('The token endpoint "%s" answered an "expires_in" that is not a number of seconds.', $this->url));
+        throw new InvalidTokenResponseException(\sprintf('The token endpoint "%s" answered an "expires_in" that is not a number of seconds.', $this->url), $response);
     }
 
     /**
