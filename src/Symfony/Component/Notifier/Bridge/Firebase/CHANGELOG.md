@@ -5,6 +5,7 @@ CHANGELOG
 ---
 
  * Add `TargetType::Fid` to send messages to a Firebase installation ID
+ * Add the `$tokenProvider` argument to `FirebaseTransport::__construct()` to present the access tokens of a `TokenProviderInterface` of symfony/security-oauth in place of the self-signed JWT
 
 8.2
 ---

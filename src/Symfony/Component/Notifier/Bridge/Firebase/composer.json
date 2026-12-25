@@ -22,6 +22,12 @@
         "symfony/http-client": "^7.4|^8.0",
         "symfony/notifier": "^8.2"
     },
+    "require-dev": {
+        "symfony/security-oauth": "^8.3"
+    },
+    "suggest": {
+        "symfony/security-oauth": "For FirebaseTransport to present the access tokens of a token provider"
+    },
     "autoload": {
         "psr-4": { "Symfony\\Component\\Notifier\\Bridge\\Firebase\\": "" },
         "exclude-from-classmap": [

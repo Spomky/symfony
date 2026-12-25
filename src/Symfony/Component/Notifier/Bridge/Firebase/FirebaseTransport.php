@@ -13,12 +13,18 @@ namespace Symfony\Component\Notifier\Bridge\Firebase;
 
 use Symfony\Component\Notifier\Exception\IncompleteDsnException;
 use Symfony\Component\Notifier\Exception\InvalidArgumentException;
+use Symfony\Component\Notifier\Exception\LogicException;
+use Symfony\Component\Notifier\Exception\RuntimeException;
 use Symfony\Component\Notifier\Exception\TransportException;
 use Symfony\Component\Notifier\Exception\UnsupportedMessageTypeException;
 use Symfony\Component\Notifier\Message\ChatMessage;
 use Symfony\Component\Notifier\Message\MessageInterface;
 use Symfony\Component\Notifier\Message\SentMessage;
 use Symfony\Component\Notifier\Transport\AbstractTransport;
+use Symfony\Component\Security\OAuth\AccessToken;
+use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
+use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
+use Symfony\Component\Security\OAuth\TokenProviderInterface;
 use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
@@ -36,6 +42,9 @@ final class FirebaseTransport extends AbstractTransport
     private string $jwt = '';
     private int $jwtExpiresAt = 0;
 
+    /**
+     * @param ?TokenProviderInterface $tokenProvider The provider of the access tokens, presented in place of the JWT signed with the service account key
+     */
     public function __construct(
         #[\SensitiveParameter] private string $token,
         #[\SensitiveParameter] private string $projectId = '',
@@ -44,6 +53,7 @@ final class FirebaseTransport extends AbstractTransport
         #[\SensitiveParameter] private string $privateKey = '',
         ?HttpClientInterface $client = null,
         ?EventDispatcherInterface $dispatcher = null,
+        private ?TokenProviderInterface $tokenProvider = null,
     ) {
         if ('' !== $this->token) {
             trigger_deprecation('symfony/firebase-notifier', '8.2', 'The $token parameter in "%s" is deprecated, use $projectId, $clientEmail, $privateKeyId and $privateKey instead.', self::class);
@@ -62,13 +72,22 @@ final class FirebaseTransport extends AbstractTransport
         return $message instanceof ChatMessage && (null === $message->getOptions() || $message->getOptions() instanceof FirebaseOptions);
     }
 
+    /**
+     * The data is sent as an object, since an empty array or keys 0, 1, 2... would be encoded as a JSON list, which Firebase rejects.
+     *
+     * A token of the provider that FCM refuses with a 401 is invalidated, and the message is not sent again.
+     */
     protected function doSend(MessageInterface $message): SentMessage
     {
         if (!$message instanceof ChatMessage) {
             throw new UnsupportedMessageTypeException(__CLASS__, ChatMessage::class, $message);
         }
 
-        if (!$this->projectId || !$this->privateKeyId || !$this->privateKey) {
+        if (null !== $this->tokenProvider && !$this->projectId) {
+            throw new IncompleteDsnException(\sprintf('The "%s" transport requires the project_id option to be specified.', self::class));
+        }
+
+        if (null === $this->tokenProvider && (!$this->projectId || !$this->privateKeyId || !$this->privateKey)) {
             throw new IncompleteDsnException(\sprintf('The "%s" transport requires project_id, private_key_id and private_key options to be specified in DSN.', self::class));
         }
 
@@ -78,7 +97,6 @@ final class FirebaseTransport extends AbstractTransport
         $options['notification'] ??= [];
         $options['notification']['body'] ??= $message->getSubject();
 
-        // data is a map: an empty array or keys 0, 1, 2... would be encoded as a JSON list, which Firebase rejects
         if ($options['data'] ?? []) {
             $options['data'] = (object) $options['data'];
         } else {
@@ -89,9 +107,10 @@ final class FirebaseTransport extends AbstractTransport
             throw new InvalidArgumentException(\sprintf('The "%s" transport requires the "token", "fid", "topic" or "condition" option to be set.', self::class));
         }
 
-        // Send
+        $token = null !== $this->tokenProvider ? $this->getAccessToken($this->tokenProvider) : null;
+
         $response = $this->client->request('POST', $endpoint, [
-            'headers' => ['Authorization' => \sprintf('Bearer %s', $this->getJwt())],
+            'headers' => ['Authorization' => \sprintf('Bearer %s', $token?->getToken() ?? $this->getJwt())],
             'json' => ['message' => $options],
         ]);
 
@@ -99,6 +118,10 @@ final class FirebaseTransport extends AbstractTransport
             $statusCode = $response->getStatusCode();
         } catch (TransportExceptionInterface $e) {
             throw new TransportException('Sending message to Firebase failed.', $response, 0, $e);
+        }
+
+        if (401 === $statusCode && null !== $token) {
+            $this->tokenProvider->invalidate($token);
         }
 
         $contentType = $response->getHeaders(false)['content-type'][0] ?? '';
@@ -121,6 +144,26 @@ final class FirebaseTransport extends AbstractTransport
         $sentMessage->setMessageId($success['name'] ?? '');
 
         return $sentMessage;
+    }
+
+    /**
+     * A token request that fails is reported with the response of the token endpoint, when there is one.
+     */
+    private function getAccessToken(TokenProviderInterface $tokenProvider): AccessToken
+    {
+        try {
+            $token = $tokenProvider->getAccessToken();
+        } catch (TokenRequestException|InvalidTokenResponseException $e) {
+            $message = 'Failed to get the Firebase access token: '.$e->getMessage();
+
+            throw null === ($response = $e->getResponse()) ? new RuntimeException($message, 0, $e) : new TransportException($message, $response, 0, $e);
+        }
+
+        if (0 !== strcasecmp('Bearer', $token->getTokenType())) {
+            throw new LogicException(\sprintf('The token provider gave a "%s" access token, and the "%s" transport presents bearer tokens only.', $token->getTokenType(), self::class));
+        }
+
+        return $token;
     }
 
     private function getJwt(): string
