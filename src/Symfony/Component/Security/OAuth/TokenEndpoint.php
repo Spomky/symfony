@@ -19,6 +19,7 @@ use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException;
 use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
 use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
 use Symfony\Component\Security\OAuth\Grant\GrantInterface;
+use Symfony\Component\Security\OAuth\Grant\GrantParameters;
 use Symfony\Contracts\HttpClient\Exception\DecodingExceptionInterface;
 use Symfony\Contracts\HttpClient\Exception\ExceptionInterface as HttpClientExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
@@ -39,6 +40,7 @@ use Symfony\Contracts\HttpClient\ResponseInterface;
 final class TokenEndpoint
 {
     private const TOKEN_RESPONSE_PARAMETERS = ['access_token', 'token_type', 'expires_in', 'scope', 'refresh_token'];
+    private const DEVICE_AUTHORIZATION_RESPONSE_PARAMETERS = ['device_code', 'user_code', 'verification_uri', 'verification_url', 'verification_uri_complete', 'expires_in', 'interval'];
 
     private readonly AccessTokenTypeInterface $accessTokenType;
 
@@ -149,13 +151,121 @@ final class TokenEndpoint
             throw new InvalidTokenResponseException(\sprintf('The token endpoint "%s" answered a "refresh_token" that is not a non-empty string.', $this->url), $response);
         }
 
+        $expiresAt = null;
+        if (null !== $expiresIn = $tokenResponse['expires_in'] ?? null) {
+            $expiresAt = self::expiresAt($expiresIn, $now) ?? throw new InvalidTokenResponseException(\sprintf('The token endpoint "%s" answered an "expires_in" that is not a number of seconds.', $this->url), $response);
+        }
+
         return new AccessToken(
             $accessToken,
             $this->accessTokenType->getTokenType(),
-            $this->expiresAt($tokenResponse['expires_in'] ?? null, $now, $response),
+            $expiresAt,
             null === $scope ? [] : array_values(array_filter(explode(' ', $scope), static fn (string $scope): bool => '' !== $scope)),
             $refreshToken,
             array_diff_key($tokenResponse, array_flip(self::TOKEN_RESPONSE_PARAMETERS)),
+        );
+    }
+
+    /**
+     * Requests a device code and a user code at the device authorization endpoint (RFC 8628, Section 3.1).
+     *
+     * The request carries the "client_id", the client authentication and the client certificate, but no DPoP proof, which RFC 9449 does not define at this endpoint.
+     * The "verification_url" Google answers stands for a missing "verification_uri", and the verification URIs must be HTTPS or on a loopback host, the user signing in there.
+     * The expiration is counted from before the request, and an error is reported as the token endpoint reports one (RFC 8628, Section 3.2).
+     *
+     * @param string                             $url        The URL of the device authorization endpoint
+     * @param list<string>                       $scopes     The scopes of the access token, RFC 6749, Section 3.3
+     * @param array<string, string|list<string>> $parameters Other parameters of the request, e.g. the "resource" of RFC 8707; a list is sent as a repeated parameter
+     *
+     * @throws InvalidArgumentException      When the URL is neither HTTPS nor on a loopback host, or a scope or a parameter is invalid
+     * @throws TokenRequestException         When the server issued no device code
+     * @throws InvalidTokenResponseException When the response holds no device code the client can use
+     */
+    public function requestDeviceAuthorization(string $url, array $scopes = [], array $parameters = []): DeviceAuthorization
+    {
+        self::checkUrl($url);
+        GrantParameters::checkScopes($scopes);
+        GrantParameters::checkParameters($parameters, ['scope']);
+
+        $body = ['client_id' => $this->clientId];
+        if ($scopes) {
+            $body['scope'] = implode(' ', $scopes);
+        }
+        $body += $parameters;
+
+        $now = $this->clock?->now() ?? new \DateTimeImmutable();
+        $response = null;
+
+        try {
+            $response = $this->send($url, static fn (): array => $body, ['headers' => ['Accept' => 'application/json']], false, true);
+
+            $statusCode = $response->getStatusCode();
+            $authorization = self::decode($response);
+        } catch (HttpClientExceptionInterface $e) {
+            throw new TokenRequestException(\sprintf('The device authorization request to "%s" failed: "%s".', $url, $e->getMessage()), null, null, $e, $response);
+        }
+
+        if (\is_string($error = $authorization['error'] ?? null)) {
+            $description = \is_string($description = $authorization['error_description'] ?? null) ? $description : null;
+            $message = null === $description
+                ? \sprintf('The device authorization endpoint "%s" refused the request with the "%s" error.', $url, $error)
+                : \sprintf('The device authorization endpoint "%s" refused the request with the "%s" error: "%s".', $url, $error, $description);
+
+            throw new TokenRequestException($message, $error, $description, null, $response);
+        }
+
+        if (200 > $statusCode || 300 <= $statusCode) {
+            throw new TokenRequestException(\sprintf('The device authorization endpoint "%s" answered with the HTTP status code %d and no OAuth 2.0 error.', $url, $statusCode), null, null, null, $response);
+        }
+
+        if (null === $authorization) {
+            throw new InvalidTokenResponseException(\sprintf('The device authorization endpoint "%s" did not answer a JSON object.', $url), $response);
+        }
+
+        foreach (['device_code', 'user_code'] as $member) {
+            if (!\is_string($authorization[$member] ?? null) || '' === $authorization[$member]) {
+                throw new InvalidTokenResponseException(\sprintf('The device authorization endpoint "%s" answered without a "%s".', $url, $member), $response);
+            }
+        }
+
+        $verificationUriMember = isset($authorization['verification_uri']) ? 'verification_uri' : 'verification_url';
+        if (!\is_string($verificationUri = $authorization[$verificationUriMember] ?? null) || '' === $verificationUri) {
+            throw new InvalidTokenResponseException(\sprintf('The device authorization endpoint "%s" answered without a "verification_uri".', $url), $response);
+        }
+
+        $verificationUriComplete = $authorization['verification_uri_complete'] ?? null;
+        if (null !== $verificationUriComplete && (!\is_string($verificationUriComplete) || '' === $verificationUriComplete)) {
+            throw new InvalidTokenResponseException(\sprintf('The device authorization endpoint "%s" answered a "verification_uri_complete" that is not a non-empty string.', $url), $response);
+        }
+
+        foreach ([$verificationUriMember => $verificationUri, 'verification_uri_complete' => $verificationUriComplete] as $member => $uri) {
+            if (null !== $uri && !SecureUrl::isSecure($uri)) {
+                throw new InvalidTokenResponseException(\sprintf('The device authorization endpoint "%s" answered a "%s" that is neither HTTPS nor on a loopback host.', $url, $member), $response);
+            }
+        }
+
+        if (null === $expiresIn = $authorization['expires_in'] ?? null) {
+            throw new InvalidTokenResponseException(\sprintf('The device authorization endpoint "%s" answered without an "expires_in".', $url), $response);
+        }
+
+        $expiresAt = self::expiresAt($expiresIn, $now) ?? throw new InvalidTokenResponseException(\sprintf('The device authorization endpoint "%s" answered an "expires_in" that is not a number of seconds.', $url), $response);
+
+        if (null !== $interval = $authorization['interval'] ?? null) {
+            $interval = self::seconds($interval);
+
+            if (null === $interval || 0 === $interval) {
+                throw new InvalidTokenResponseException(\sprintf('The device authorization endpoint "%s" answered an "interval" that is not a positive number of seconds.', $url), $response);
+            }
+        }
+
+        return new DeviceAuthorization(
+            $authorization['device_code'],
+            $authorization['user_code'],
+            $verificationUri,
+            $expiresAt,
+            $interval,
+            $verificationUriComplete,
+            array_diff_key($authorization, array_flip(self::DEVICE_AUTHORIZATION_RESPONSE_PARAMETERS)),
         );
     }
 
@@ -221,26 +331,31 @@ final class TokenEndpoint
     }
 
     /**
-     * Reads "expires_in", the lifetime of the token in seconds, as an integer or a string of digits.
+     * Adds "expires_in", a lifetime in seconds, to the time of the request, or returns null when it is not a number of seconds.
      */
-    private function expiresAt(mixed $expiresIn, \DateTimeImmutable $now, ResponseInterface $response): ?\DateTimeImmutable
+    private static function expiresAt(mixed $expiresIn, \DateTimeImmutable $now): ?\DateTimeImmutable
     {
-        if (null === $expiresIn) {
+        if (null === $seconds = self::seconds($expiresIn)) {
             return null;
         }
 
-        if (\is_string($expiresIn) && preg_match('/^\d++$/', $expiresIn)) {
-            $expiresIn = (int) $expiresIn;
-        }
-
         try {
-            if (\is_int($expiresIn) && 0 <= $expiresIn) {
-                return $now->add(new \DateInterval('PT'.$expiresIn.'S'));
-            }
+            return $now->add(new \DateInterval('PT'.$seconds.'S'));
         } catch (\DateMalformedIntervalStringException) {
+            return null;
+        }
+    }
+
+    /**
+     * Reads a number of seconds as an integer or a string of digits, or returns null when it is neither.
+     */
+    private static function seconds(mixed $value): ?int
+    {
+        if (\is_string($value) && preg_match('/^\d++$/', $value)) {
+            $value = (int) $value;
         }
 
-        throw new InvalidTokenResponseException(\sprintf('The token endpoint "%s" answered an "expires_in" that is not a number of seconds.', $this->url), $response);
+        return \is_int($value) && 0 <= $value ? $value : null;
     }
 
     /**
