@@ -11,8 +11,6 @@
 
 namespace Symfony\Component\Security\OAuth\Grant;
 
-use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException;
-
 /**
  * The client credentials grant of RFC 6749, Section 4.4, for a client acting on its own behalf.
  *
@@ -36,13 +34,7 @@ final class ClientCredentialsGrant implements GrantInterface
         private readonly array $parameters = [],
     ) {
         GrantParameters::checkScopes($scopes);
-
-        foreach ($resources as $resource) {
-            if (!\is_string($resource) || !preg_match('/^[a-zA-Z][a-zA-Z0-9+.-]*+:[^#]*+$/', $resource)) {
-                throw new InvalidArgumentException(\sprintf('The OAuth2 resource "%s" is invalid: a resource is an absolute URI without a fragment (RFC 8707, Section 2).', \is_string($resource) ? $resource : get_debug_type($resource)));
-            }
-        }
-
+        GrantParameters::checkResources($resources);
         GrantParameters::checkParameters($parameters, ['scope', 'resource']);
     }
 

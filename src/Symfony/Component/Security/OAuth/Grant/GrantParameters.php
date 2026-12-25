@@ -40,6 +40,18 @@ final class GrantParameters
     }
 
     /**
+     * @param list<string> $resources
+     */
+    public static function checkResources(array $resources): void
+    {
+        foreach ($resources as $resource) {
+            if (!\is_string($resource) || !preg_match('/^[a-zA-Z][a-zA-Z0-9+.-]*+:[^#]*+$/', $resource)) {
+                throw new InvalidArgumentException(\sprintf('The OAuth2 resource "%s" is invalid: a resource is an absolute URI without a fragment (RFC 8707, Section 2).', \is_string($resource) ? $resource : get_debug_type($resource)));
+            }
+        }
+    }
+
+    /**
      * @param array<string, string|list<string>> $parameters
      * @param list<string>                       $owned      The parameters the grant sets itself
      */

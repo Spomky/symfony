@@ -37,6 +37,8 @@ use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
 use Symfony\Component\Security\OAuth\Grant\ClientCredentialsGrant;
 use Symfony\Component\Security\OAuth\Grant\GrantInterface;
 use Symfony\Component\Security\OAuth\Grant\JwtBearerGrant;
+use Symfony\Component\Security\OAuth\Grant\RefreshTokenGrant;
+use Symfony\Component\Security\OAuth\Tests\Fixtures\RefreshTokenStore;
 use Symfony\Component\Security\OAuth\TokenEndpoint;
 use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
@@ -140,6 +142,16 @@ class TokenEndpointTest extends TestCase
         $endpoint->requestToken(new ClientCredentialsGrant([], ['https://a.example.com/', 'urn:example:b']));
 
         $this->assertSame('grant_type=client_credentials&client_id=client-id&resource=https%3A%2F%2Fa.example.com%2F&resource=urn%3Aexample%3Ab', $this->requests[0]['options']['body']);
+    }
+
+    public function testSendsTheRefreshTokenOfTheStoreWithTheScopesTheResourcesAndTheOtherParameters()
+    {
+        $endpoint = $this->createEndpoint(new JsonMockResponse(['access_token' => 'access-123']));
+
+        $endpoint->requestToken(new RefreshTokenGrant(new RefreshTokenStore('user-42', 'refresh-1'), ['read', 'write'], ['https://a.example.com/', 'urn:example:b'], ['audience' => 'https://api.example.com']));
+
+        $this->assertSame('grant_type=refresh_token&client_id=client-id&refresh_token=refresh-1&scope=read+write&resource=https%3A%2F%2Fa.example.com%2F&resource=urn%3Aexample%3Ab&audience=https%3A%2F%2Fapi.example.com', $this->requests[0]['options']['body']);
+        $this->assertSame('Basic '.base64_encode('client-id:client-secret'), $this->sentHeader(0, 'Authorization'));
     }
 
     public function testAGrantCannotReplaceTheGrantTypeNorTheClientId()
@@ -673,6 +685,7 @@ class TokenEndpointTest extends TestCase
     {
         yield 'client_credentials' => [new ClientCredentialsGrant()];
         yield 'jwt-bearer' => [new JwtBearerGrant(new JWK(self::JWK), 'issuer', null, [], [], [], 'ES256')];
+        yield 'refresh_token' => [new RefreshTokenGrant(new RefreshTokenStore('user-42', 'refresh-1'))];
     }
 
     private function createEndpoint(MockResponse ...$responses): TokenEndpoint

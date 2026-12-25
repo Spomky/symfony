@@ -19,7 +19,10 @@ use Symfony\Component\Lock\LockFactory;
 use Symfony\Component\Lock\LockInterface;
 use Symfony\Component\Security\OAuth\AccessTokenType\BoundTokenTypeInterface;
 use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException;
+use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
 use Symfony\Component\Security\OAuth\Grant\GrantInterface;
+use Symfony\Component\Security\OAuth\Grant\RefreshTokenGrant;
+use Symfony\Contracts\HttpClient\Exception\ExceptionInterface as HttpClientExceptionInterface;
 
 /**
  * Provides the access tokens a client obtains with a grant, and keeps them in a cache pool until they expire.
@@ -37,6 +40,7 @@ use Symfony\Component\Security\OAuth\Grant\GrantInterface;
  * Without a pool, each call requests a token, invalidate() does nothing, and the lock factory is not used.
  *
  * A token is kept and returned without its refresh token.
+ * With a RefreshTokenGrant, the refresh token the server issues is saved in the store of the grant before the token is kept or returned, even from a response the token endpoint refuses, since the server has already consumed the old one.
  *
  * @author Florent Morselli <florent.morselli@spomky-labs.com>
  */
@@ -210,15 +214,37 @@ final class TokenProvider implements TokenProviderInterface
     }
 
     /**
-     * Requests a token, and returns it without its refresh token.
+     * Requests a token, and returns it without its refresh token, which goes to the store of a RefreshTokenGrant.
+     *
+     * The refresh token of a response the token endpoint refuses is saved too, when it is a non-empty string.
      */
     private function requestToken(): AccessToken
     {
-        $token = $this->tokenEndpoint->requestToken($this->grant);
+        $store = $this->grant instanceof RefreshTokenGrant ? $this->grant->getStore() : null;
 
-        if (null === $token->getRefreshToken()) {
+        try {
+            $token = $this->tokenEndpoint->requestToken($this->grant);
+        } catch (InvalidTokenResponseException $e) {
+            if (null !== $store) {
+                try {
+                    $refreshToken = $e->getResponse()?->toArray(false)['refresh_token'] ?? null;
+                } catch (HttpClientExceptionInterface) {
+                    $refreshToken = null;
+                }
+
+                if (\is_string($refreshToken) && '' !== $refreshToken) {
+                    $store->saveRefreshToken($refreshToken);
+                }
+            }
+
+            throw $e;
+        }
+
+        if (null === $refreshToken = $token->getRefreshToken()) {
             return $token;
         }
+
+        $store?->saveRefreshToken($refreshToken);
 
         return new AccessToken($token->getToken(), $token->getTokenType(), $token->getExpiresAt(), $token->getScopes(), null, $token->getExtraParameters());
     }
