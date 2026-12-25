@@ -16,10 +16,11 @@ use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\MockResponse;
 use Symfony\Component\KeyManagement\Bridge\GoogleCloudKms\GoogleCloudKms;
-use Symfony\Component\KeyManagement\Bridge\GoogleCloudKms\TokenProviderInterface;
 use Symfony\Component\KeyManagement\Ciphertext;
 use Symfony\Component\KeyManagement\Exception\DecryptionFailedException;
 use Symfony\Component\KeyManagement\Exception\RuntimeException;
+use Symfony\Component\Security\OAuth\AccessToken;
+use Symfony\Component\Security\OAuth\TokenProviderInterface;
 
 class GoogleCloudKmsIntegrityTest extends TestCase
 {
@@ -306,7 +307,7 @@ class GoogleCloudKmsIntegrityTest extends TestCase
     private function kms(MockHttpClient $client): GoogleCloudKms
     {
         $tokens = $this->createStub(TokenProviderInterface::class);
-        $tokens->method('getToken')->willReturn('token');
+        $tokens->method('getAccessToken')->willReturn(new AccessToken('token', 'Bearer'));
 
         return new GoogleCloudKms($client, $tokens);
     }

@@ -1,0 +1,17 @@
+imports:
+    - { resource: ../config/default.yml }
+
+framework:
+    mailer:
+        dsn: 'null://null'
+    notifier:
+        texter_transports:
+            smsbiuras: 'null://null'
+    lock: ~
+
+services:
+    test.mailer.transport_factory.gmail: { alias: mailer.transport_factory.gmail, public: true }
+    test.mailer.transport_factory.microsoftgraph: { alias: mailer.transport_factory.microsoftgraph, public: true }
+    test.notifier.transport_factory.orange-sms: { alias: notifier.transport_factory.orange-sms, public: true }
+    test.key_management.factory.azure_key_vault: { alias: key_management.factory.azure_key_vault, public: true }
+    test.key_management.factory.google_cloud_kms: { alias: key_management.factory.google_cloud_kms, public: true }

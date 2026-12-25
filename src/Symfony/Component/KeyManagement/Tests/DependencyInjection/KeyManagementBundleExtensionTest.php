@@ -119,6 +119,24 @@ class KeyManagementBundleExtensionTest extends TestCase
         yield 'scaleway' => ['key_management.factory.scaleway'];
     }
 
+    #[TestWith(['key_management.factory.azure_key_vault'])]
+    #[TestWith(['key_management.factory.google_cloud_kms'])]
+    public function testAnOAuthFactoryGetsTheTokenPoolAndTheLockFactory(string $serviceId)
+    {
+        $container = $this->createContainerFromClosure(static function (ContainerBuilder $container) {
+            $container->loadFromExtension('key_management', []);
+        });
+
+        if (!$container->hasDefinition($serviceId)) {
+            $this->markTestSkipped(\sprintf('"%s" is not installed.', $serviceId));
+        }
+
+        $arguments = $container->getDefinition($serviceId)->getArguments();
+        $this->assertCount(3, $arguments);
+        $this->assertEquals(new Reference('cache.oauth', ContainerInterface::NULL_ON_INVALID_REFERENCE), $arguments[1]);
+        $this->assertEquals(new Reference('lock.factory', ContainerInterface::NULL_ON_INVALID_REFERENCE), $arguments[2]);
+    }
+
     #[DataProvider('provideOptionalServices')]
     public function testAnOptionalServiceNamesThePackageItNeeds(string $serviceId, array $expectedTag)
     {

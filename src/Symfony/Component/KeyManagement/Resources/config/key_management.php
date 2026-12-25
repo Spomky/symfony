@@ -60,12 +60,20 @@ return static function (ContainerConfigurator $container) {
             ->tag('container.remove_if_missing', ['class' => AwsKmsFactory::class, 'package' => 'symfony/aws-key-management', 'parent_packages' => ['symfony/key-management']])
 
         ->set('key_management.factory.azure_key_vault', AzureKeyVaultFactory::class)
-            ->args([service('http_client')->nullOnInvalid()])
+            ->args([
+                service('http_client')->nullOnInvalid(),
+                service('cache.oauth')->nullOnInvalid(),
+                service('lock.factory')->nullOnInvalid(),
+            ])
             ->tag('key_management.factory')
             ->tag('container.remove_if_missing', ['class' => AzureKeyVaultFactory::class, 'package' => 'symfony/azure-keyvault-key-management', 'parent_packages' => ['symfony/key-management']])
 
         ->set('key_management.factory.google_cloud_kms', GoogleCloudKmsFactory::class)
-            ->args([service('http_client')->nullOnInvalid()])
+            ->args([
+                service('http_client')->nullOnInvalid(),
+                service('cache.oauth')->nullOnInvalid(),
+                service('lock.factory')->nullOnInvalid(),
+            ])
             ->tag('key_management.factory')
             ->tag('container.remove_if_missing', ['class' => GoogleCloudKmsFactory::class, 'package' => 'symfony/google-cloud-key-management', 'parent_packages' => ['symfony/key-management']])
 

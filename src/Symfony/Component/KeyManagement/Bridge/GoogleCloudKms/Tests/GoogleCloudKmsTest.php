@@ -11,19 +11,27 @@
 
 namespace Symfony\Component\KeyManagement\Bridge\GoogleCloudKms\Tests;
 
+use Jose\Component\KeyManagement\JWKFactory;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\HttpClient\Exception\TransportException;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\MockResponse;
 use Symfony\Component\KeyManagement\Bridge\GoogleCloudKms\GoogleCloudKms;
-use Symfony\Component\KeyManagement\Bridge\GoogleCloudKms\ServiceAccountTokenProvider;
-use Symfony\Component\KeyManagement\Bridge\GoogleCloudKms\TokenProviderInterface;
 use Symfony\Component\KeyManagement\Ciphertext;
 use Symfony\Component\KeyManagement\Exception\DecryptionFailedException;
 use Symfony\Component\KeyManagement\Exception\InvalidArgumentException;
 use Symfony\Component\KeyManagement\Exception\KeyNotFoundException;
 use Symfony\Component\KeyManagement\Exception\RuntimeException;
+use Symfony\Component\Security\OAuth\AccessToken;
+use Symfony\Component\Security\OAuth\ClientAuthentication\NoClientAuthentication;
+use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
+use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
+use Symfony\Component\Security\OAuth\Grant\JwtBearerGrant;
+use Symfony\Component\Security\OAuth\TokenEndpoint;
+use Symfony\Component\Security\OAuth\TokenProvider;
+use Symfony\Component\Security\OAuth\TokenProviderInterface;
 
 class GoogleCloudKmsTest extends TestCase
 {
@@ -68,7 +76,7 @@ class GoogleCloudKmsTest extends TestCase
                 : self::encryptedResponse('ciphertext');
         }, self::BASE);
 
-        $provider = new ServiceAccountTokenProvider($client, 'sa@my-proj.iam.gserviceaccount.com', file_get_contents(__DIR__.'/Fixtures/private_key.pem'));
+        $provider = self::tokenProvider($client);
         $kms = new GoogleCloudKms($client, $provider);
         $kms->encrypt(self::KEY, 'first');
         $kms->encrypt(self::KEY, 'second');
@@ -82,33 +90,6 @@ class GoogleCloudKmsTest extends TestCase
         $this->assertContains('Authorization: Bearer T2', $kmsHeaders[3]);
     }
 
-    public function testInitialTokenTransportFailureIsWrapped()
-    {
-        $transportError = new TransportException('Token endpoint unavailable.');
-        $provider = new class($transportError) implements TokenProviderInterface {
-            public function __construct(private TransportException $error)
-            {
-            }
-
-            public function getToken(): string
-            {
-                throw $this->error;
-            }
-
-            public function invalidateToken(#[\SensitiveParameter] string $token): void
-            {
-            }
-        };
-
-        try {
-            (new GoogleCloudKms($this->clientThatMustNotBeCalled(), $provider))->encrypt(self::KEY, 'hello');
-            $this->fail('The transport error should be wrapped.');
-        } catch (RuntimeException $e) {
-            $this->assertSame('Failed to reach Google Cloud KMS.', $e->getMessage());
-            $this->assertSame($transportError, $e->getPrevious());
-        }
-    }
-
     public function testSecondUnauthorizedResponseInvalidatesTheReplacementToken()
     {
         $tokenRequests = 0;
@@ -118,7 +99,7 @@ class GoogleCloudKmsTest extends TestCase
             new MockResponse(json_encode(['error' => ['message' => 'replacement rejected']]), ['http_code' => 401]),
             self::encryptedResponse('ciphertext'),
         ], ['T1', 'T2', 'T3'], $tokenRequests, $kmsRequests);
-        $kms = new GoogleCloudKms($client, new ServiceAccountTokenProvider($client, 'sa@my-proj.iam.gserviceaccount.com', file_get_contents(__DIR__.'/Fixtures/private_key.pem')));
+        $kms = new GoogleCloudKms($client, self::tokenProvider($client));
 
         try {
             $kms->encrypt(self::KEY, 'first');
@@ -144,7 +125,7 @@ class GoogleCloudKmsTest extends TestCase
             new MockResponse(json_encode(['error' => ['message' => 'permission denied']]), ['http_code' => 403]),
             new MockResponse(json_encode(['error' => ['message' => 'permission denied']]), ['http_code' => 403]),
         ], ['T1', 'T2'], $tokenRequests, $kmsRequests);
-        $kms = new GoogleCloudKms($client, new ServiceAccountTokenProvider($client, 'sa@my-proj.iam.gserviceaccount.com', file_get_contents(__DIR__.'/Fixtures/private_key.pem')));
+        $kms = new GoogleCloudKms($client, self::tokenProvider($client));
 
         try {
             $kms->encrypt(self::KEY, 'first');
@@ -183,7 +164,7 @@ class GoogleCloudKmsTest extends TestCase
             new MockResponse(json_encode(['error' => ['message' => 'request denied']]), ['http_code' => $status]),
             self::encryptedResponse('ciphertext'),
         ], ['T1'], $tokenRequests, $kmsRequests);
-        $kms = new GoogleCloudKms($client, new ServiceAccountTokenProvider($client, 'sa@my-proj.iam.gserviceaccount.com', file_get_contents(__DIR__.'/Fixtures/private_key.pem')));
+        $kms = new GoogleCloudKms($client, self::tokenProvider($client));
 
         try {
             $kms->encrypt(self::KEY, 'first');
@@ -208,7 +189,7 @@ class GoogleCloudKmsTest extends TestCase
             new MockResponse(json_encode(['error' => ['message' => 'expired']]), ['http_code' => 401]),
             self::encryptedResponse('ciphertext'),
         ], ['T1', 'T1', 'T2'], $tokenRequests, $kmsRequests);
-        $kms = new GoogleCloudKms($client, new ServiceAccountTokenProvider($client, 'sa@my-proj.iam.gserviceaccount.com', file_get_contents(__DIR__.'/Fixtures/private_key.pem')));
+        $kms = new GoogleCloudKms($client, self::tokenProvider($client));
 
         try {
             $kms->encrypt(self::KEY, 'first');
@@ -238,7 +219,7 @@ class GoogleCloudKmsTest extends TestCase
                 ++$canceledResponses;
             }
         }]);
-        $kms = new GoogleCloudKms($client, new ServiceAccountTokenProvider($client, 'sa@my-proj.iam.gserviceaccount.com', file_get_contents(__DIR__.'/Fixtures/private_key.pem')));
+        $kms = new GoogleCloudKms($client, self::tokenProvider($client));
 
         $dataKey = $kms->generateDataKey(self::KEY);
 
@@ -262,15 +243,64 @@ class GoogleCloudKmsTest extends TestCase
         $client = $this->mockClient([
             new MockResponse(json_encode(['error' => ['message' => 'expired']]), ['http_code' => 401]),
         ], ['T1', new MockResponse(json_encode(['error' => 'invalid_client']), ['http_code' => 503])], $tokenRequests, $kmsRequests);
-        $kms = new GoogleCloudKms($client, new ServiceAccountTokenProvider($client, 'sa@my-proj.iam.gserviceaccount.com', file_get_contents(__DIR__.'/Fixtures/private_key.pem')));
+        $kms = new GoogleCloudKms($client, self::tokenProvider($client));
 
-        $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('Google token request failed (HTTP 503)');
         try {
             $kms->encrypt(self::KEY, 'hello');
-        } finally {
-            $this->assertSame(2, $tokenRequests);
-            $this->assertCount(1, $kmsRequests);
+            $this->fail('The token request failure should be reported.');
+        } catch (RuntimeException $e) {
+            $this->assertSame('Google token request failed: The token endpoint "https://oauth2.googleapis.com/token" refused the request with the "invalid_client" error.', $e->getMessage());
+            $this->assertInstanceOf(TokenRequestException::class, $e->getPrevious());
+        }
+
+        $this->assertSame(2, $tokenRequests);
+        $this->assertCount(1, $kmsRequests);
+    }
+
+    public static function provideTokenProviderFailures(): iterable
+    {
+        yield 'refused request' => [new TokenRequestException('The token endpoint refused the request.')];
+        yield 'unusable response' => [new InvalidTokenResponseException('The token endpoint answered without an "access_token".')];
+    }
+
+    #[DataProvider('provideTokenProviderFailures')]
+    public function testTokenProviderFailureIsWrapped(TokenRequestException|InvalidTokenResponseException $error)
+    {
+        $provider = new class($error) implements TokenProviderInterface {
+            public function __construct(private TokenRequestException|InvalidTokenResponseException $error)
+            {
+            }
+
+            public function getAccessToken(): AccessToken
+            {
+                throw $this->error;
+            }
+
+            public function invalidate(AccessToken $token): void
+            {
+            }
+        };
+
+        try {
+            (new GoogleCloudKms($this->clientThatMustNotBeCalled(), $provider))->encrypt(self::KEY, 'hello');
+            $this->fail('The token provider failure should be wrapped.');
+        } catch (RuntimeException $e) {
+            $this->assertSame('Google token request failed: '.$error->getMessage(), $e->getMessage());
+            $this->assertSame($error, $e->getPrevious());
+        }
+    }
+
+    public function testUnreachableTokenEndpointIsWrapped()
+    {
+        $transportError = new TransportException('Connection refused.');
+        $client = new MockHttpClient(static fn (): MockResponse => throw $transportError, self::BASE);
+
+        try {
+            (new GoogleCloudKms($client, self::tokenProvider($client)))->encrypt(self::KEY, 'hello');
+            $this->fail('The transport error should be wrapped.');
+        } catch (RuntimeException $e) {
+            $this->assertSame('Google token request failed: The token request to "https://oauth2.googleapis.com/token" failed: "Connection refused.".', $e->getMessage());
+            $this->assertSame($transportError, $e->getPrevious()->getPrevious());
         }
     }
 
@@ -284,18 +314,18 @@ class GoogleCloudKmsTest extends TestCase
             {
             }
 
-            public function getToken(): string
+            public function getAccessToken(): AccessToken
             {
                 if (!$this->issued) {
                     $this->issued = true;
 
-                    return 'T1';
+                    return new AccessToken('T1', 'Bearer');
                 }
 
                 throw $this->error;
             }
 
-            public function invalidateToken(#[\SensitiveParameter] string $token): void
+            public function invalidate(AccessToken $token): void
             {
             }
         };
@@ -323,28 +353,28 @@ class GoogleCloudKmsTest extends TestCase
         $this->assertSame(1, $canceledResponses);
     }
 
-    public function testReplacementTokenTransportFailureIsWrappedAndCancelsTheResponse()
+    public function testReplacementTokenRequestFailureIsWrappedAndCancelsTheResponse()
     {
-        $transportError = new TransportException('Token endpoint unavailable.');
-        $provider = new class($transportError) implements TokenProviderInterface {
+        $error = new TokenRequestException('The token endpoint refused the request.');
+        $provider = new class($error) implements TokenProviderInterface {
             private bool $issued = false;
 
-            public function __construct(private TransportException $error)
+            public function __construct(private TokenRequestException $error)
             {
             }
 
-            public function getToken(): string
+            public function getAccessToken(): AccessToken
             {
                 if (!$this->issued) {
                     $this->issued = true;
 
-                    return 'T1';
+                    return new AccessToken('T1', 'Bearer');
                 }
 
                 throw $this->error;
             }
 
-            public function invalidateToken(#[\SensitiveParameter] string $token): void
+            public function invalidate(AccessToken $token): void
             {
             }
         };
@@ -362,10 +392,10 @@ class GoogleCloudKmsTest extends TestCase
 
         try {
             (new GoogleCloudKms($client, $provider))->encrypt(self::KEY, 'hello');
-            $this->fail('The transport error should be wrapped.');
+            $this->fail('The token request failure should be wrapped.');
         } catch (RuntimeException $e) {
-            $this->assertSame('Failed to reach Google Cloud KMS.', $e->getMessage());
-            $this->assertSame($transportError, $e->getPrevious());
+            $this->assertSame('Google token request failed: The token endpoint refused the request.', $e->getMessage());
+            $this->assertSame($error, $e->getPrevious());
         }
 
         $this->assertCount(1, $kmsRequests);
@@ -380,7 +410,7 @@ class GoogleCloudKmsTest extends TestCase
             new MockResponse(json_encode(['error' => ['message' => 'expired']]), ['http_code' => 401]),
             new MockResponse(json_encode(['error' => ['message' => 'invalid ciphertext']]), ['http_code' => 404]),
         ], ['T1', 'T2'], $tokenRequests, $kmsRequests);
-        $kms = new GoogleCloudKms($client, new ServiceAccountTokenProvider($client, 'sa@my-proj.iam.gserviceaccount.com', file_get_contents(__DIR__.'/Fixtures/private_key.pem')));
+        $kms = new GoogleCloudKms($client, self::tokenProvider($client));
 
         $this->expectException(DecryptionFailedException::class);
         try {
@@ -401,7 +431,7 @@ class GoogleCloudKmsTest extends TestCase
             new MockResponse(json_encode(['error' => ['message' => 'expired']]), ['http_code' => 401]),
             new MockResponse(json_encode(['error' => ['message' => 'replacement rejected']]), ['http_code' => 401]),
         ], ['T1', 'T2'], $tokenRequests, $kmsRequests);
-        $kms = new GoogleCloudKms($client, new ServiceAccountTokenProvider($client, 'sa@my-proj.iam.gserviceaccount.com', file_get_contents(__DIR__.'/Fixtures/private_key.pem')));
+        $kms = new GoogleCloudKms($client, self::tokenProvider($client));
 
         try {
             $kms->decrypt(new Ciphertext('Y2lwaGVyRnJvbUdjcA==', self::KEY));
@@ -763,6 +793,20 @@ class GoogleCloudKmsTest extends TestCase
         }, self::BASE);
     }
 
+    /**
+     * The provider the factory builds from a service-account JSON, with a pool so that a token outlives a call.
+     */
+    private static function tokenProvider(MockHttpClient $client): TokenProviderInterface
+    {
+        $key = method_exists(JWKFactory::class, 'fromKey') ? (new JWKFactory())->fromKey(file_get_contents(__DIR__.'/Fixtures/private_key.pem')) : JWKFactory::createFromKey(file_get_contents(__DIR__.'/Fixtures/private_key.pem'));
+
+        return new TokenProvider(
+            new TokenEndpoint($client, 'https://oauth2.googleapis.com/token', 'sa@my-proj.iam.gserviceaccount.com', new NoClientAuthentication()),
+            new JwtBearerGrant($key, 'sa@my-proj.iam.gserviceaccount.com', null, [], ['scope' => 'https://www.googleapis.com/auth/cloudkms']),
+            new ArrayAdapter(),
+        );
+    }
+
     private function staticToken(string $value): TokenProviderInterface
     {
         return new class($value) implements TokenProviderInterface {
@@ -770,12 +814,12 @@ class GoogleCloudKmsTest extends TestCase
             {
             }
 
-            public function getToken(): string
+            public function getAccessToken(): AccessToken
             {
-                return $this->value;
+                return new AccessToken($this->value, 'Bearer');
             }
 
-            public function invalidateToken(#[\SensitiveParameter] string $token): void
+            public function invalidate(AccessToken $token): void
             {
             }
         };

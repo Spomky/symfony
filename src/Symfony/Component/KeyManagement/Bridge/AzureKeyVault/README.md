@@ -15,19 +15,13 @@ are not covered by Symfony's
 [Backward Compatibility Promise](https://symfony.com/doc/current/contributing/code/bc.html).
 
 ```php
-use Symfony\Component\HttpClient\HttpClient;
-use Symfony\Component\KeyManagement\Bridge\AzureKeyVault\AzureKeyVault;
-use Symfony\Component\KeyManagement\Bridge\AzureKeyVault\ClientCredentialsTokenProvider;
+use Symfony\Component\KeyManagement\Bridge\AzureKeyVault\AzureKeyVaultFactory;
+use Symfony\Component\KeyManagement\Dsn;
 
-$client = HttpClient::createForBaseUri('https://my-vault.vault.azure.net/');
-$tokens = new ClientCredentialsTokenProvider(
-    $client,
-    $_SERVER['AZURE_TENANT_ID'],
-    $_SERVER['AZURE_CLIENT_ID'],
-    $_SERVER['AZURE_CLIENT_SECRET'],
+// $pool is a PSR-6 cache pool shared by every instance of the application
+$kms = (new AzureKeyVaultFactory(null, $pool))->create(
+    Dsn::fromString('azure-keyvault://CLIENT_ID:CLIENT_SECRET@my-vault.vault.azure.net?tenant=TENANT_ID'),
 );
-
-$kms = new AzureKeyVault($client, $tokens);
 
 // Use the key name for the latest version on writes, or append `/<version>` to select one.
 $ciphertext = $kms->encrypt('app-key', 'hello world');
@@ -42,18 +36,18 @@ Each new ciphertext and wrapped data key records the key version it was produced
 Authentication
 --------------
 
-Bring your own [`TokenProviderInterface`](TokenProviderInterface.php) to plug
-any Azure AD flow: the bundled `ClientCredentialsTokenProvider` covers the
-`client_credentials` grant (tenant id + client id + client secret) and caches
-the token in memory until 60 seconds before its advertised expiration.
+The factory covers the `client_credentials` grant (tenant id + client id +
+client secret), with the `TokenProvider` of `symfony/security-oauth`. The
+token is kept in the cache pool given to the factory until 60 seconds before
+its advertised expiration. Without a pool, each operation requests a token.
 Managed Identity, Workload Identity, federated credentials, on-behalf-of, ...
-are out of scope for the default provider; implement
-`TokenProviderInterface` for your authentication flow.
+are out of scope for the factory; implement the `TokenProviderInterface` of
+`symfony/security-oauth` for your authentication flow and pass it to
+`AzureKeyVault`.
 
-Custom token providers implement `invalidateToken($token)` to discard a cached
-token only when it matches the rejected value. If Key Vault responds with HTTP
-401, the bridge obtains a new token and retries the request once if that token
-differs. HTTP 403 is reported directly without invalidating the token.
+If Key Vault responds with HTTP 401, the bridge invalidates the token and
+retries the request once if the new token differs. HTTP 403 is reported
+directly without invalidating the token.
 
 Algorithms
 ----------

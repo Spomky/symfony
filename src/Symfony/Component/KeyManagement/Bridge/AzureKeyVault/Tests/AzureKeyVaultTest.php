@@ -13,19 +13,26 @@ namespace Symfony\Component\KeyManagement\Bridge\AzureKeyVault\Tests;
 
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\HttpClient\Exception\TransportException;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\MockResponse;
 use Symfony\Component\KeyManagement\Base64UrlSafe;
 use Symfony\Component\KeyManagement\Bridge\AzureKeyVault\AzureKeyVault;
-use Symfony\Component\KeyManagement\Bridge\AzureKeyVault\ClientCredentialsTokenProvider;
-use Symfony\Component\KeyManagement\Bridge\AzureKeyVault\TokenProviderInterface;
 use Symfony\Component\KeyManagement\Ciphertext;
 use Symfony\Component\KeyManagement\Exception\DecryptionFailedException;
 use Symfony\Component\KeyManagement\Exception\InvalidArgumentException;
 use Symfony\Component\KeyManagement\Exception\KeyNotFoundException;
 use Symfony\Component\KeyManagement\Exception\RuntimeException;
 use Symfony\Component\KeyManagement\Exception\UnsupportedOperationException;
+use Symfony\Component\Security\OAuth\AccessToken;
+use Symfony\Component\Security\OAuth\ClientAuthentication\ClientSecretPost;
+use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
+use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
+use Symfony\Component\Security\OAuth\Grant\ClientCredentialsGrant;
+use Symfony\Component\Security\OAuth\TokenEndpoint;
+use Symfony\Component\Security\OAuth\TokenProvider;
+use Symfony\Component\Security\OAuth\TokenProviderInterface;
 
 class AzureKeyVaultTest extends TestCase
 {
@@ -223,7 +230,7 @@ class AzureKeyVaultTest extends TestCase
                 : new MockResponse(json_encode(['kid' => self::VAULT.'keys/app-key/v1', 'value' => 'ciphertext']));
         }, self::VAULT);
 
-        $kms = new AzureKeyVault($client, new ClientCredentialsTokenProvider($client, 'tenant', 'client', 'secret'));
+        $kms = new AzureKeyVault($client, self::tokenProvider($client));
         $kms->encrypt('app-key', 'first');
         $kms->encrypt('app-key', 'second');
         $kms->encrypt('app-key', 'third');
@@ -236,33 +243,6 @@ class AzureKeyVaultTest extends TestCase
         $this->assertContains('Authorization: Bearer T2', $kmsHeaders[3]);
     }
 
-    public function testInitialTokenTransportFailureIsWrapped()
-    {
-        $transportError = new TransportException('Token endpoint unavailable.');
-        $provider = new class($transportError) implements TokenProviderInterface {
-            public function __construct(private TransportException $error)
-            {
-            }
-
-            public function getToken(): string
-            {
-                throw $this->error;
-            }
-
-            public function invalidateToken(#[\SensitiveParameter] string $token): void
-            {
-            }
-        };
-
-        try {
-            (new AzureKeyVault($this->clientThatMustNotBeCalled(), $provider))->encrypt('app-key', 'hello');
-            $this->fail('The transport error should be wrapped.');
-        } catch (RuntimeException $e) {
-            $this->assertSame('Failed to reach Azure Key Vault.', $e->getMessage());
-            $this->assertSame($transportError, $e->getPrevious());
-        }
-    }
-
     public function testSecondUnauthorizedResponseInvalidatesTheReplacementToken()
     {
         $tokenRequests = 0;
@@ -272,7 +252,7 @@ class AzureKeyVaultTest extends TestCase
             new MockResponse(json_encode(['error' => ['message' => 'replacement rejected']]), ['http_code' => 401]),
             new MockResponse(json_encode(['kid' => self::VAULT.'keys/app-key/v1', 'value' => 'ciphertext'])),
         ], ['T1', 'T2', 'T3'], $tokenRequests, $kmsRequests);
-        $kms = new AzureKeyVault($client, new ClientCredentialsTokenProvider($client, 'tenant', 'client', 'secret'));
+        $kms = new AzureKeyVault($client, self::tokenProvider($client));
 
         try {
             $kms->encrypt('app-key', 'first');
@@ -298,7 +278,7 @@ class AzureKeyVaultTest extends TestCase
             new MockResponse(json_encode(['error' => ['message' => 'permission denied']]), ['http_code' => 403]),
             new MockResponse(json_encode(['error' => ['message' => 'permission denied']]), ['http_code' => 403]),
         ], ['T1', 'T2'], $tokenRequests, $kmsRequests);
-        $kms = new AzureKeyVault($client, new ClientCredentialsTokenProvider($client, 'tenant', 'client', 'secret'));
+        $kms = new AzureKeyVault($client, self::tokenProvider($client));
 
         try {
             $kms->encrypt('app-key', 'first');
@@ -337,7 +317,7 @@ class AzureKeyVaultTest extends TestCase
             new MockResponse(json_encode(['error' => ['message' => 'request denied']]), ['http_code' => $status]),
             new MockResponse(json_encode(['kid' => self::VAULT.'keys/app-key/v1', 'value' => 'ciphertext'])),
         ], ['T1'], $tokenRequests, $kmsRequests);
-        $kms = new AzureKeyVault($client, new ClientCredentialsTokenProvider($client, 'tenant', 'client', 'secret'));
+        $kms = new AzureKeyVault($client, self::tokenProvider($client));
 
         try {
             $kms->encrypt('app-key', 'first');
@@ -362,7 +342,7 @@ class AzureKeyVaultTest extends TestCase
             new MockResponse(json_encode(['error' => ['message' => 'expired']]), ['http_code' => 401]),
             new MockResponse(json_encode(['kid' => self::VAULT.'keys/app-key/v1', 'value' => 'ciphertext'])),
         ], ['T1', 'T1', 'T2'], $tokenRequests, $kmsRequests);
-        $kms = new AzureKeyVault($client, new ClientCredentialsTokenProvider($client, 'tenant', 'client', 'secret'));
+        $kms = new AzureKeyVault($client, self::tokenProvider($client));
 
         try {
             $kms->encrypt('app-key', 'first');
@@ -392,7 +372,7 @@ class AzureKeyVaultTest extends TestCase
                 ++$canceledResponses;
             }
         }]);
-        $kms = new AzureKeyVault($client, new ClientCredentialsTokenProvider($client, 'tenant', 'client', 'secret'));
+        $kms = new AzureKeyVault($client, self::tokenProvider($client));
 
         $dataKey = $kms->generateDataKey('app-key');
 
@@ -416,15 +396,64 @@ class AzureKeyVaultTest extends TestCase
         $client = $this->mockClient([
             new MockResponse(json_encode(['error' => ['message' => 'expired']]), ['http_code' => 401]),
         ], ['T1', new MockResponse(json_encode(['error' => 'invalid_client']), ['http_code' => 503])], $tokenRequests, $kmsRequests);
-        $kms = new AzureKeyVault($client, new ClientCredentialsTokenProvider($client, 'tenant', 'client', 'secret'));
+        $kms = new AzureKeyVault($client, self::tokenProvider($client));
 
-        $this->expectException(RuntimeException::class);
-        $this->expectExceptionMessage('Azure AD token request failed (HTTP 503)');
         try {
             $kms->encrypt('app-key', 'hello');
-        } finally {
-            $this->assertSame(2, $tokenRequests);
-            $this->assertCount(1, $kmsRequests);
+            $this->fail('The token request failure should be reported.');
+        } catch (RuntimeException $e) {
+            $this->assertSame('Azure AD token request failed: The token endpoint "https://login.microsoftonline.com/tenant/oauth2/v2.0/token" refused the request with the "invalid_client" error.', $e->getMessage());
+            $this->assertInstanceOf(TokenRequestException::class, $e->getPrevious());
+        }
+
+        $this->assertSame(2, $tokenRequests);
+        $this->assertCount(1, $kmsRequests);
+    }
+
+    public static function provideTokenProviderFailures(): iterable
+    {
+        yield 'refused request' => [new TokenRequestException('The token endpoint refused the request.')];
+        yield 'unusable response' => [new InvalidTokenResponseException('The token endpoint answered without an "access_token".')];
+    }
+
+    #[DataProvider('provideTokenProviderFailures')]
+    public function testTokenProviderFailureIsWrapped(TokenRequestException|InvalidTokenResponseException $error)
+    {
+        $provider = new class($error) implements TokenProviderInterface {
+            public function __construct(private TokenRequestException|InvalidTokenResponseException $error)
+            {
+            }
+
+            public function getAccessToken(): AccessToken
+            {
+                throw $this->error;
+            }
+
+            public function invalidate(AccessToken $token): void
+            {
+            }
+        };
+
+        try {
+            (new AzureKeyVault($this->clientThatMustNotBeCalled(), $provider))->encrypt('app-key', 'hello');
+            $this->fail('The token provider failure should be wrapped.');
+        } catch (RuntimeException $e) {
+            $this->assertSame('Azure AD token request failed: '.$error->getMessage(), $e->getMessage());
+            $this->assertSame($error, $e->getPrevious());
+        }
+    }
+
+    public function testUnreachableTokenEndpointIsWrapped()
+    {
+        $transportError = new TransportException('Connection refused.');
+        $client = new MockHttpClient(static fn (): MockResponse => throw $transportError, self::VAULT);
+
+        try {
+            (new AzureKeyVault($client, self::tokenProvider($client)))->encrypt('app-key', 'hello');
+            $this->fail('The transport error should be wrapped.');
+        } catch (RuntimeException $e) {
+            $this->assertSame('Azure AD token request failed: The token request to "https://login.microsoftonline.com/tenant/oauth2/v2.0/token" failed: "Connection refused.".', $e->getMessage());
+            $this->assertSame($transportError, $e->getPrevious()->getPrevious());
         }
     }
 
@@ -438,18 +467,18 @@ class AzureKeyVaultTest extends TestCase
             {
             }
 
-            public function getToken(): string
+            public function getAccessToken(): AccessToken
             {
                 if (!$this->issued) {
                     $this->issued = true;
 
-                    return 'T1';
+                    return new AccessToken('T1', 'Bearer');
                 }
 
                 throw $this->error;
             }
 
-            public function invalidateToken(#[\SensitiveParameter] string $token): void
+            public function invalidate(AccessToken $token): void
             {
             }
         };
@@ -477,28 +506,28 @@ class AzureKeyVaultTest extends TestCase
         $this->assertSame(1, $canceledResponses);
     }
 
-    public function testReplacementTokenTransportFailureIsWrappedAndCancelsTheResponse()
+    public function testReplacementTokenRequestFailureIsWrappedAndCancelsTheResponse()
     {
-        $transportError = new TransportException('Token endpoint unavailable.');
-        $provider = new class($transportError) implements TokenProviderInterface {
+        $error = new TokenRequestException('The token endpoint refused the request.');
+        $provider = new class($error) implements TokenProviderInterface {
             private bool $issued = false;
 
-            public function __construct(private TransportException $error)
+            public function __construct(private TokenRequestException $error)
             {
             }
 
-            public function getToken(): string
+            public function getAccessToken(): AccessToken
             {
                 if (!$this->issued) {
                     $this->issued = true;
 
-                    return 'T1';
+                    return new AccessToken('T1', 'Bearer');
                 }
 
                 throw $this->error;
             }
 
-            public function invalidateToken(#[\SensitiveParameter] string $token): void
+            public function invalidate(AccessToken $token): void
             {
             }
         };
@@ -516,10 +545,10 @@ class AzureKeyVaultTest extends TestCase
 
         try {
             (new AzureKeyVault($client, $provider))->encrypt('app-key', 'hello');
-            $this->fail('The transport error should be wrapped.');
+            $this->fail('The token request failure should be wrapped.');
         } catch (RuntimeException $e) {
-            $this->assertSame('Failed to reach Azure Key Vault.', $e->getMessage());
-            $this->assertSame($transportError, $e->getPrevious());
+            $this->assertSame('Azure AD token request failed: The token endpoint refused the request.', $e->getMessage());
+            $this->assertSame($error, $e->getPrevious());
         }
 
         $this->assertCount(1, $kmsRequests);
@@ -534,7 +563,7 @@ class AzureKeyVaultTest extends TestCase
             new MockResponse(json_encode(['error' => ['message' => 'expired']]), ['http_code' => 401]),
             new MockResponse(json_encode(['error' => ['message' => 'invalid ciphertext']]), ['http_code' => 400]),
         ], ['T1', 'T2'], $tokenRequests, $kmsRequests);
-        $kms = new AzureKeyVault($client, new ClientCredentialsTokenProvider($client, 'tenant', 'client', 'secret'));
+        $kms = new AzureKeyVault($client, self::tokenProvider($client));
 
         $this->expectException(DecryptionFailedException::class);
         try {
@@ -555,7 +584,7 @@ class AzureKeyVaultTest extends TestCase
             new MockResponse(json_encode(['error' => ['message' => 'expired']]), ['http_code' => 401]),
             new MockResponse(json_encode(['error' => ['message' => 'replacement rejected']]), ['http_code' => 401]),
         ], ['T1', 'T2'], $tokenRequests, $kmsRequests);
-        $kms = new AzureKeyVault($client, new ClientCredentialsTokenProvider($client, 'tenant', 'client', 'secret'));
+        $kms = new AzureKeyVault($client, self::tokenProvider($client));
 
         try {
             $kms->decrypt(new Ciphertext('RSA-OAEP-256.CipherFromAzure', 'app-key'));
@@ -1004,6 +1033,18 @@ class AzureKeyVaultTest extends TestCase
         }, self::VAULT);
     }
 
+    /**
+     * The provider the factory builds from the DSN, with a pool so that a token outlives a call.
+     */
+    private static function tokenProvider(MockHttpClient $client): TokenProviderInterface
+    {
+        return new TokenProvider(
+            new TokenEndpoint($client, 'https://login.microsoftonline.com/tenant/oauth2/v2.0/token', 'client', new ClientSecretPost('secret')),
+            new ClientCredentialsGrant(['https://vault.azure.net/.default']),
+            new ArrayAdapter(),
+        );
+    }
+
     private function staticToken(string $value): TokenProviderInterface
     {
         return new class($value) implements TokenProviderInterface {
@@ -1011,12 +1052,12 @@ class AzureKeyVaultTest extends TestCase
             {
             }
 
-            public function getToken(): string
+            public function getAccessToken(): AccessToken
             {
-                return $this->value;
+                return new AccessToken($this->value, 'Bearer');
             }
 
-            public function invalidateToken(#[\SensitiveParameter] string $token): void
+            public function invalidate(AccessToken $token): void
             {
             }
         };

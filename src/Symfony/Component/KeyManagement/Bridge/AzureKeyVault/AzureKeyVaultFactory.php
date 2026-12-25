@@ -11,6 +11,7 @@
 
 namespace Symfony\Component\KeyManagement\Bridge\AzureKeyVault;
 
+use Psr\Cache\CacheItemPoolInterface;
 use Symfony\Component\HttpClient\HttpClient;
 use Symfony\Component\KeyManagement\DecrypterInterface;
 use Symfony\Component\KeyManagement\Dsn;
@@ -18,6 +19,11 @@ use Symfony\Component\KeyManagement\EncrypterInterface;
 use Symfony\Component\KeyManagement\Exception\InvalidArgumentException;
 use Symfony\Component\KeyManagement\Exception\UnsupportedSchemeException;
 use Symfony\Component\KeyManagement\Factory\KmsFactoryInterface;
+use Symfony\Component\Lock\LockFactory;
+use Symfony\Component\Security\OAuth\ClientAuthentication\ClientSecretPost;
+use Symfony\Component\Security\OAuth\Grant\ClientCredentialsGrant;
+use Symfony\Component\Security\OAuth\TokenEndpoint;
+use Symfony\Component\Security\OAuth\TokenProvider;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 
 /**
@@ -34,9 +40,12 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
  * The audience comes from the host suffix and the `audience` option overrides it, but the authority is always the public Microsoft Entra one:
  * a sovereign cloud needs another, so wire {@see AzureKeyVault} manually there with a suitable token provider.
  *
+ * The client id and secret are exchanged for an access token with the
+ * `client_credentials` grant, the secret sent in the request body.
+ *
  * Users that need Managed Identity, Workload Identity, or any other Azure AD
- * flow should wire {@see AzureKeyVault} manually with a custom
- * {@see TokenProviderInterface}.
+ * flow should wire {@see AzureKeyVault} manually with their own
+ * {@see \Symfony\Component\Security\OAuth\TokenProviderInterface} of symfony/security-oauth.
  *
  * @author Florent Morselli <florent.morselli@spomky-labs.com>
  *
@@ -49,14 +58,7 @@ final class AzureKeyVaultFactory implements KmsFactoryInterface
     private const string MANAGED_HSM_AUDIENCE = 'https://managedhsm.azure.net/.default';
     private const float DEFAULT_TIMEOUT = 5.0;
     private const float DEFAULT_MAX_DURATION = 10.0;
-
-    /**
-     * @param HttpClientInterface|null $client The client the DSN's base URI is applied to, so that a timeout, a retry policy or the profiler set on the application's client reach the KMS; a client of its own is built when none is given
-     */
-    public function __construct(
-        private readonly ?HttpClientInterface $client = null,
-    ) {
-    }
+    private const string TOKEN_ENDPOINT = 'https://login.microsoftonline.com/%s/oauth2/v2.0/token';
     private const array MANAGED_HSM_HOST_SUFFIXES = [
         '.managedhsm.azure.net',
         '.managedhsm.usgovcloudapi.net',
@@ -64,6 +66,18 @@ final class AzureKeyVaultFactory implements KmsFactoryInterface
     ];
 
     private const array ALGORITHMS = ['RSA-OAEP-256', 'A128GCM', 'A192GCM', 'A256GCM'];
+
+    /**
+     * @param HttpClientInterface|null    $client      The client the DSN's base URI is applied to, so that a timeout, a retry policy or the profiler set on the application's client reach the KMS; a client of its own is built when none is given
+     * @param CacheItemPoolInterface|null $pool        The pool the access tokens are kept in; none keeps no token
+     * @param LockFactory|null            $lockFactory The lock factory that lets one process request a token at a time
+     */
+    public function __construct(
+        private readonly ?HttpClientInterface $client = null,
+        private readonly ?CacheItemPoolInterface $pool = null,
+        private readonly ?LockFactory $lockFactory = null,
+    ) {
+    }
 
     public function supports(#[\SensitiveParameter] Dsn $dsn): bool
     {
@@ -98,9 +112,20 @@ final class AzureKeyVaultFactory implements KmsFactoryInterface
 
         $client = $this->scopedClient($baseUri, $timeouts);
 
+        try {
+            $tokenProvider = new TokenProvider(
+                new TokenEndpoint($client, \sprintf(self::TOKEN_ENDPOINT, rawurlencode($tenantId)), $dsn->user, new ClientSecretPost($dsn->password)),
+                new ClientCredentialsGrant([$audience]),
+                $this->pool,
+                $this->lockFactory,
+            );
+        } catch (\InvalidArgumentException $e) {
+            throw new InvalidArgumentException(\sprintf('The "%s://" DSN cannot request an Azure AD token: ', $dsn->scheme).$e->getMessage(), 0, $e);
+        }
+
         return new AzureKeyVault(
             $client,
-            new ClientCredentialsTokenProvider($client, $tenantId, $dsn->user, $dsn->password, $audience),
+            $tokenProvider,
             self::algorithmOption($dsn, 'algorithm'),
             self::algorithmOption($dsn, 'wrap_algorithm'),
             $dsn->getOption('api_version', '7.4'),

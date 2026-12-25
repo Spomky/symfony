@@ -207,6 +207,9 @@ KeyManagement
    Before, such an AAD was refused with an `UnsupportedOperationException`.
    On Vault 1.11 and 1.12, the bridge still refuses it, but Vault 1.10 and older ignore `associated_data` without any warning: encryption succeeds, the ciphertext is not bound to the AAD and decrypts with any AAD.
    The bridge cannot detect it, so upgrade Vault before or with Symfony.
+ * [BC BREAK] The GoogleCloudKms and AzureKeyVault bridges take the `TokenProviderInterface` of the `symfony/security-oauth` package.
+   Their own `TokenProviderInterface`, `ServiceAccountTokenProvider` and `ClientCredentialsTokenProvider` are removed.
+   Build the bridges from their DSN, or implement the new interface, whose `getAccessToken()` returns an `AccessToken` and whose `invalidate()` forgets a refused one.
 
 Lock
 ----

@@ -18,13 +18,14 @@ use Symfony\Component\HttpClient\Response\MockResponse;
 use Symfony\Component\KeyManagement\Base64UrlSafe;
 use Symfony\Component\KeyManagement\Bridge\AzureKeyVault\AzureKeyVault;
 use Symfony\Component\KeyManagement\Bridge\AzureKeyVault\AzureKeyVaultFactory;
-use Symfony\Component\KeyManagement\Bridge\AzureKeyVault\TokenProviderInterface;
 use Symfony\Component\KeyManagement\Ciphertext;
 use Symfony\Component\KeyManagement\Dsn;
 use Symfony\Component\KeyManagement\Exception\DecryptionFailedException;
 use Symfony\Component\KeyManagement\Exception\InvalidArgumentException;
 use Symfony\Component\KeyManagement\Exception\RuntimeException;
 use Symfony\Component\KeyManagement\Exception\UnsupportedOperationException;
+use Symfony\Component\Security\OAuth\AccessToken;
+use Symfony\Component\Security\OAuth\TokenProviderInterface;
 
 class AzureKeyVaultAlgorithmsTest extends TestCase
 {
@@ -261,12 +262,12 @@ class AzureKeyVaultAlgorithmsTest extends TestCase
     private function tokens(): TokenProviderInterface
     {
         return new class implements TokenProviderInterface {
-            public function getToken(): string
+            public function getAccessToken(): AccessToken
             {
-                return 'TOKEN';
+                return new AccessToken('TOKEN', 'Bearer');
             }
 
-            public function invalidateToken(string $token): void
+            public function invalidate(AccessToken $token): void
             {
             }
         };

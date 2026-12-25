@@ -22,6 +22,10 @@ use Symfony\Component\KeyManagement\Exception\InvalidArgumentException;
 use Symfony\Component\KeyManagement\Exception\KeyNotFoundException;
 use Symfony\Component\KeyManagement\Exception\RuntimeException;
 use Symfony\Component\KeyManagement\Exception\UnsupportedOperationException;
+use Symfony\Component\Security\OAuth\AccessToken;
+use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
+use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
+use Symfony\Component\Security\OAuth\TokenProviderInterface;
 use Symfony\Contracts\HttpClient\Exception\DecodingExceptionInterface;
 use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
@@ -33,7 +37,7 @@ use Symfony\Contracts\HttpClient\ResponseInterface;
  * Crypto operations stay server-side: the master key never leaves the vault.
  * The caller passes a {@see HttpClientInterface} scoped to the vault or Managed HSM
  * base URI (e.g. `https://my-vault.vault.azure.net/`) and a {@see TokenProviderInterface}
- * for its audience.
+ * of symfony/security-oauth for its audience.
  *
  * Algorithm matrix:
  *   - RSA keys: `RSA-OAEP-256` (default). Suited to
@@ -303,6 +307,8 @@ final class AzureKeyVault implements DecrypterInterface, EncrypterInterface, Dat
     }
 
     /**
+     * A 401 invalidates the token and retries once with a new one. When the new token is the refused one, retrying cannot succeed, and it is invalidated so that it does not stay cached for the next call.
+     *
      * @param array<string, mixed> $body
      *
      * @return array<string, mixed>
@@ -310,10 +316,10 @@ final class AzureKeyVault implements DecrypterInterface, EncrypterInterface, Dat
     private function request(string $method, string $path, array $body, string $keyId, bool $treatClientErrorAsDecryptionFailure = false): array
     {
         $token = $this->getToken();
-        $response = $this->send($method, $path, $body, $token);
+        $response = $this->send($method, $path, $body, $token->getToken());
 
         if (401 === $response->getStatusCode()) {
-            $this->tokens->invalidateToken($token);
+            $this->tokens->invalidate($token);
 
             try {
                 $newToken = $this->getToken();
@@ -323,15 +329,14 @@ final class AzureKeyVault implements DecrypterInterface, EncrypterInterface, Dat
                 throw $e;
             }
 
-            if ($newToken === $token) {
-                // retrying with the same token cannot succeed, and it must not stay cached for the next call
-                $this->tokens->invalidateToken($newToken);
+            if (hash_equals($token->getToken(), $newToken->getToken())) {
+                $this->tokens->invalidate($newToken);
             } else {
                 $response->cancel();
-                $response = $this->send($method, $path, $body, $newToken);
+                $response = $this->send($method, $path, $body, $newToken->getToken());
 
                 if (401 === $response->getStatusCode()) {
-                    $this->tokens->invalidateToken($newToken);
+                    $this->tokens->invalidate($newToken);
                 }
             }
         }
@@ -367,12 +372,12 @@ final class AzureKeyVault implements DecrypterInterface, EncrypterInterface, Dat
         }
     }
 
-    private function getToken(): string
+    private function getToken(): AccessToken
     {
         try {
-            return $this->tokens->getToken();
-        } catch (TransportExceptionInterface $e) {
-            throw new RuntimeException('Failed to reach Azure Key Vault.', 0, $e);
+            return $this->tokens->getAccessToken();
+        } catch (TokenRequestException|InvalidTokenResponseException $e) {
+            throw new RuntimeException('Azure AD token request failed: '.$e->getMessage(), 0, $e);
         }
     }
 

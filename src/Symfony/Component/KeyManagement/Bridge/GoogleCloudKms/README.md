@@ -14,14 +14,13 @@ are not covered by Symfony's
 [Backward Compatibility Promise](https://symfony.com/doc/current/contributing/code/bc.html).
 
 ```php
-use Symfony\Component\HttpClient\HttpClient;
-use Symfony\Component\KeyManagement\Bridge\GoogleCloudKms\GoogleCloudKms;
-use Symfony\Component\KeyManagement\Bridge\GoogleCloudKms\ServiceAccountTokenProvider;
+use Symfony\Component\KeyManagement\Bridge\GoogleCloudKms\GoogleCloudKmsFactory;
+use Symfony\Component\KeyManagement\Dsn;
 
-$client = HttpClient::createForBaseUri('https://cloudkms.googleapis.com/v1/');
-$tokens = ServiceAccountTokenProvider::fromJsonFile($client, '/path/to/service-account.json');
-
-$kms = new GoogleCloudKms($client, $tokens);
+// $pool is a PSR-6 cache pool shared by every instance of the application
+$kms = (new GoogleCloudKmsFactory(null, $pool))->create(
+    Dsn::fromString('gcp-kms://default?credentials=/path/to/service-account.json'),
+);
 
 // $keyId is the Cloud KMS resource name; pin a version with
 // `.../cryptoKeyVersions/<n>` if needed.
@@ -41,20 +40,21 @@ $result = $dataKey->use(fn (string $dek): string => /* local AEAD encrypt */);
 Authentication
 --------------
 
-The bundled `ServiceAccountTokenProvider` covers the most common case: a
-JSON service-account key downloaded from the GCP console. The provider
-signs a JWT with the account's RSA private key (RS256) and exchanges it for
-an OAuth2 access token at the Google token endpoint, caching the result
-until 60s before expiration.
+The factory covers the most common case: a JSON service-account key
+downloaded from the GCP console. It signs a JWT with the account's RSA
+private key (RS256) and exchanges it for an OAuth2 access token at the
+account's `token_uri`, with the `TokenProvider` of `symfony/security-oauth`.
+The token is kept in the cache pool given to the factory until 60s before
+expiration. Without a pool, each operation requests a token.
 
 For Application Default Credentials, the GCE/GKE/Cloud Run metadata
-server, Workload Identity Federation, or any other flow, implement
-`TokenProviderInterface` against your platform.
+server, Workload Identity Federation, or any other flow, implement the
+`TokenProviderInterface` of `symfony/security-oauth` and pass it to
+`GoogleCloudKms`.
 
-Custom token providers implement `invalidateToken($token)` to discard a cached
-token only when it matches the rejected value. If Cloud KMS responds with HTTP
-401, the bridge obtains a new token and retries the request once if that token
-differs. HTTP 403 is reported directly without invalidating the token.
+If Cloud KMS responds with HTTP 401, the bridge invalidates the token and
+retries the request once if the new token differs. HTTP 403 is reported
+directly without invalidating the token.
 
 DSN scheme
 ----------

@@ -27,8 +27,8 @@ use Symfony\Component\Security\OAuth\Grant\JwtBearerGrant;
 use Symfony\Component\Security\OAuth\TokenEndpoint;
 
 /**
- * Replays the token requests that Mailer's Google and MicrosoftGraph TokenManager, KeyManagement's ServiceAccountTokenProvider
- * and ClientCredentialsTokenProvider, and Notifier's OrangeSmsTransport build by hand.
+ * Replays the token requests that the Google and MicrosoftGraph Mailer bridges, the GoogleCloudKms and AzureKeyVault KeyManagement bridges,
+ * and the OrangeSms Notifier bridge built by hand before they used this package.
  *
  * The token endpoint sends the same requests, plus the "client_id", the "jti" of an assertion, "Accept: application/json", and it follows no redirect.
  */
