@@ -29,10 +29,12 @@
         "web-token/jwt-library": "^3.3.2|^4.0"
     },
     "conflict": {
+        "symfony/http-client": "<7.4",
         "symfony/lock": "<7.4",
         "symfony/security-http": "<8.3"
     },
     "suggest": {
+        "symfony/http-client": "For AccessTokenHttpClient",
         "symfony/lock": "For TokenProvider to request a token from one instance at a time"
     },
     "autoload": {
