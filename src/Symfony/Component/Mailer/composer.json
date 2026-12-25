@@ -35,6 +35,7 @@
         "symfony/messenger": "^7.4|^8.0",
         "symfony/process": "^7.4|^8.0",
         "symfony/rate-limiter": "^7.4|^8.0",
+        "symfony/security-oauth": "^8.3",
         "symfony/twig-bridge": "^7.4|^8.0",
         "symfony/webhook": "^8.2"
     },
@@ -43,6 +44,9 @@
         "symfony/console": "<8.2",
         "symfony/dependency-injection": "<8.2",
         "symfony/http-client-contracts": "<2.5"
+    },
+    "suggest": {
+        "symfony/security-oauth": "For XOAuth2Authenticator to present the access tokens of a token provider"
     },
     "autoload": {
         "psr-4": { "Symfony\\Component\\Mailer\\": "" },

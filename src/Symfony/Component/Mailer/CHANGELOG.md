@@ -5,6 +5,7 @@ CHANGELOG
 ---
 
  * Allow env var processors in `mailer.envelope.recipients` to resolve lists of addresses
+ * Add the `$tokenProvider` constructor argument to `XOAuth2Authenticator` to present the access tokens of a `TokenProviderInterface` of symfony/security-oauth in place of the password
 
 8.2
 ---
