@@ -12,6 +12,8 @@
 namespace Symfony\Component\Mailer\Bridge\Google\Tests\Transport;
 
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\JsonMockResponse;
@@ -20,8 +22,13 @@ use Symfony\Component\Mailer\Bridge\Google\TokenManager;
 use Symfony\Component\Mailer\Bridge\Google\Transport\GmailApiTransport;
 use Symfony\Component\Mailer\Envelope;
 use Symfony\Component\Mailer\Exception\HttpTransportException;
+use Symfony\Component\Mailer\Exception\TransportException;
 use Symfony\Component\Mime\Address;
 use Symfony\Component\Mime\Email;
+use Symfony\Component\Security\OAuth\AccessToken;
+use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
+use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
+use Symfony\Component\Security\OAuth\TokenProviderInterface;
 use Symfony\Contracts\HttpClient\ResponseInterface;
 
 class GmailApiTransportTest extends TestCase
@@ -36,7 +43,7 @@ class GmailApiTransportTest extends TestCase
     {
         return [
             [
-                new GmailApiTransport(self::createTokenManager(), 'user@example.com'),
+                new GmailApiTransport(self::createTokenProvider(), 'user@example.com'),
                 'gmail+api://user@example.com',
             ],
         ];
@@ -64,7 +71,7 @@ class GmailApiTransportTest extends TestCase
             return new JsonMockResponse(['id' => 'message-id-123', 'threadId' => 'thread-id-456'], ['http_code' => 200]);
         });
 
-        $transport = new GmailApiTransport(self::createTokenManager(), 'fabpot@symfony.com', $client);
+        $transport = new GmailApiTransport(self::createTokenProvider(), 'fabpot@symfony.com', $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -87,7 +94,7 @@ class GmailApiTransportTest extends TestCase
             return new JsonMockResponse(['id' => 'msg-123'], ['http_code' => 200]);
         });
 
-        $transport = new GmailApiTransport(self::createTokenManager(), 'fabpot@symfony.com', $client);
+        $transport = new GmailApiTransport(self::createTokenProvider(), 'fabpot@symfony.com', $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -113,7 +120,7 @@ class GmailApiTransportTest extends TestCase
             return new JsonMockResponse(['id' => 'msg-123'], ['http_code' => 200]);
         });
 
-        $transport = new GmailApiTransport(self::createTokenManager(), 'fabpot@symfony.com', $client);
+        $transport = new GmailApiTransport(self::createTokenProvider(), 'fabpot@symfony.com', $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -137,7 +144,7 @@ class GmailApiTransportTest extends TestCase
             return new JsonMockResponse(['id' => 'msg-123'], ['http_code' => 200]);
         });
 
-        $transport = new GmailApiTransport(self::createTokenManager(), 'fabpot@symfony.com', $client);
+        $transport = new GmailApiTransport(self::createTokenProvider(), 'fabpot@symfony.com', $client);
 
         $mail = new Email();
         $mail->subject('HTML Email')
@@ -160,7 +167,7 @@ class GmailApiTransportTest extends TestCase
             return new JsonMockResponse(['id' => 'msg-123'], ['http_code' => 200]);
         });
 
-        $transport = new GmailApiTransport(self::createTokenManager(), 'fabpot@symfony.com', $client);
+        $transport = new GmailApiTransport(self::createTokenProvider(), 'fabpot@symfony.com', $client);
 
         $mail = new Email();
         $mail->subject('Email with attachment')
@@ -176,7 +183,7 @@ class GmailApiTransportTest extends TestCase
     {
         $client = new MockHttpClient(static fn (): ResponseInterface => new MockResponse('{"error": {"message": "Quota exceeded"}}', ['http_code' => 429]));
 
-        $transport = new GmailApiTransport(self::createTokenManager(), 'fabpot@symfony.com', $client);
+        $transport = new GmailApiTransport(self::createTokenProvider(), 'fabpot@symfony.com', $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -203,7 +210,7 @@ class GmailApiTransportTest extends TestCase
             return new JsonMockResponse(['id' => 'msg-123'], ['http_code' => 200]);
         });
 
-        $transport = new GmailApiTransport(self::createTokenManager(), 'fabpot@symfony.com', $client);
+        $transport = new GmailApiTransport(self::createTokenProvider(), 'fabpot@symfony.com', $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -227,7 +234,7 @@ class GmailApiTransportTest extends TestCase
             return new JsonMockResponse(['id' => 'msg-123', 'access_token' => 'ACCESSTOKEN', 'expires_in' => 3600], ['http_code' => 200]);
         });
 
-        $transport = new GmailApiTransport(self::createTokenManager(), 'fabpot@symfony.com', $client);
+        $transport = new GmailApiTransport(self::createTokenProvider(), 'fabpot@symfony.com', $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -254,7 +261,7 @@ class GmailApiTransportTest extends TestCase
             return new JsonMockResponse(['id' => 'msg-123', 'access_token' => 'ACCESSTOKEN', 'expires_in' => 3600], ['http_code' => 200]);
         });
 
-        $transport = new GmailApiTransport(self::createTokenManager(), 'fabpot@symfony.com', $client);
+        $transport = new GmailApiTransport(self::createTokenProvider(), 'fabpot@symfony.com', $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -270,14 +277,111 @@ class GmailApiTransportTest extends TestCase
         $this->assertSame(trim($reported[1]), trim($sent[1]));
     }
 
-    private static function createTokenManager(): TokenManager
+    #[Group('legacy')]
+    #[IgnoreDeprecations]
+    public function testSendsTheTokenOfADeprecatedTokenManager()
     {
-        return new TokenManager(
+        $this->expectUserDeprecationMessage(\sprintf('Since symfony/google-mailer 8.3: Passing a "%s" to "%s::__construct()" is deprecated, pass a "%s" instead.', TokenManager::class, GmailApiTransport::class, TokenProviderInterface::class));
+
+        $tokenManager = new TokenManager(
             'service@example.iam.gserviceaccount.com',
             file_get_contents(__DIR__.'/../Fixtures/private_key.pem'),
             'user@example.com',
-            new MockHttpClient(new JsonMockResponse(['access_token' => 'ACCESSTOKEN', 'expires_in' => 3600])),
+            new MockHttpClient(new JsonMockResponse(['access_token' => 'LEGACYTOKEN', 'expires_in' => 3600])),
         );
+        $client = new MockHttpClient(function (string $method, string $url, array $options): ResponseInterface {
+            $this->assertSame('Authorization: Bearer LEGACYTOKEN', $options['normalized_headers']['authorization'][0]);
+
+            return new JsonMockResponse(['id' => 'msg-123']);
+        });
+
+        (new GmailApiTransport($tokenManager, 'fabpot@symfony.com', $client))->send(self::createEmail());
+    }
+
+    public function testARefusedTokenRequestIsReportedWithTheResponseOfTheTokenEndpoint()
+    {
+        $tokenResponse = new MockResponse('{"error": "invalid_grant"}', ['http_code' => 400]);
+        $client = new MockHttpClient(static fn (): never => throw new \LogicException('No email can be sent without a token.'));
+        $transport = new GmailApiTransport(self::createFailingTokenProvider(new TokenRequestException('The token endpoint refused the request.', 'invalid_grant', null, null, $tokenResponse)), 'fabpot@symfony.com', $client);
+
+        try {
+            $transport->send(self::createEmail());
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', HttpTransportException::class));
+        } catch (HttpTransportException $e) {
+            $this->assertSame('Unable to authenticate with Google: The token endpoint refused the request.', $e->getMessage());
+            $this->assertSame($tokenResponse, $e->getResponse());
+            $this->assertInstanceOf(TokenRequestException::class, $e->getPrevious());
+        }
+    }
+
+    public function testAnUnusableTokenResponseIsReportedWithTheResponseOfTheTokenEndpoint()
+    {
+        $tokenResponse = new MockResponse('{}');
+        $transport = new GmailApiTransport(self::createFailingTokenProvider(new InvalidTokenResponseException('The token endpoint answered without an "access_token".', $tokenResponse)), 'fabpot@symfony.com', new MockHttpClient());
+
+        try {
+            $transport->send(self::createEmail());
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', HttpTransportException::class));
+        } catch (HttpTransportException $e) {
+            $this->assertSame($tokenResponse, $e->getResponse());
+            $this->assertInstanceOf(InvalidTokenResponseException::class, $e->getPrevious());
+        }
+    }
+
+    public function testATokenRequestThatGotNoResponseIsATransportFailure()
+    {
+        $transport = new GmailApiTransport(self::createFailingTokenProvider(new TokenRequestException('The token request failed.')), 'fabpot@symfony.com', new MockHttpClient());
+
+        try {
+            $transport->send(self::createEmail());
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', TransportException::class));
+        } catch (TransportException $e) {
+            $this->assertNotInstanceOf(HttpTransportException::class, $e);
+            $this->assertSame('Unable to authenticate with Google: The token request failed.', $e->getMessage());
+            $this->assertInstanceOf(TokenRequestException::class, $e->getPrevious());
+        }
+    }
+
+    private static function createTokenProvider(): TokenProviderInterface
+    {
+        return new class implements TokenProviderInterface {
+            public function getAccessToken(): AccessToken
+            {
+                return new AccessToken('ACCESSTOKEN', 'Bearer');
+            }
+
+            public function invalidate(AccessToken $token): void
+            {
+            }
+        };
+    }
+
+    private static function createFailingTokenProvider(\Throwable $exception): TokenProviderInterface
+    {
+        return new class($exception) implements TokenProviderInterface {
+            public function __construct(
+                private readonly \Throwable $exception,
+            ) {
+            }
+
+            public function getAccessToken(): AccessToken
+            {
+                throw $this->exception;
+            }
+
+            public function invalidate(AccessToken $token): void
+            {
+            }
+        };
+    }
+
+    private static function createEmail(): Email
+    {
+        return (new Email())
+            ->subject('Hello!')
+            ->to(new Address('bob@symfony.com', 'Bob'))
+            ->from(new Address('fabpot@symfony.com', 'Fabien'))
+            ->text('Hello There!');
     }
 
     private function base64UrlDecode(string $data): string

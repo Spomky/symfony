@@ -16,12 +16,16 @@ use Psr\Log\LoggerInterface;
 use Symfony\Component\Mailer\Bridge\Google\TokenManager;
 use Symfony\Component\Mailer\Envelope;
 use Symfony\Component\Mailer\Exception\HttpTransportException;
+use Symfony\Component\Mailer\Exception\TransportException;
 use Symfony\Component\Mailer\SentMessage;
 use Symfony\Component\Mailer\Transport\AbstractApiTransport;
 use Symfony\Component\Mime\Address;
 use Symfony\Component\Mime\Email;
 use Symfony\Component\Mime\Header\Headers;
 use Symfony\Component\Mime\Header\MailboxListHeader;
+use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
+use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
+use Symfony\Component\Security\OAuth\TokenProviderInterface;
 use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 use Symfony\Contracts\HttpClient\ResponseInterface;
@@ -35,13 +39,20 @@ final class GmailApiTransport extends AbstractApiTransport
 {
     private const API_ENDPOINT = 'https://gmail.googleapis.com/gmail/v1/users/%s/messages/send';
 
+    /**
+     * @param TokenManager|TokenProviderInterface $tokenManager The provider of the access tokens; a TokenManager is deprecated
+     */
     public function __construct(
-        private readonly TokenManager $tokenManager,
+        private readonly TokenManager|TokenProviderInterface $tokenManager,
         private readonly string $userEmail,
         ?HttpClientInterface $client = null,
         ?EventDispatcherInterface $dispatcher = null,
         ?LoggerInterface $logger = null,
     ) {
+        if ($tokenManager instanceof TokenManager) {
+            trigger_deprecation('symfony/google-mailer', '8.3', 'Passing a "%s" to "%s()" is deprecated, pass a "%s" instead.', 'Symfony\Component\Mailer\Bridge\Google\TokenManager', __METHOD__, TokenProviderInterface::class);
+        }
+
         parent::__construct($client, $dispatcher, $logger);
     }
 
@@ -70,7 +81,7 @@ final class GmailApiTransport extends AbstractApiTransport
             'json' => [
                 'raw' => $encodedMessage,
             ],
-            'auth_bearer' => $this->tokenManager->getToken(),
+            'auth_bearer' => $this->getAccessToken(),
         ]);
 
         try {
@@ -122,6 +133,24 @@ final class GmailApiTransport extends AbstractApiTransport
 
         if ($bcc = array_values(array_filter($envelope->getRecipients(), static fn (Address $address): bool => !\in_array(strtolower($address->getAddress()), $kept, true)))) {
             $headers->addMailboxListHeader('Bcc', $bcc);
+        }
+    }
+
+    /**
+     * A token the server refused is reported with the response of the token endpoint, when there is one.
+     */
+    private function getAccessToken(): string
+    {
+        if ($this->tokenManager instanceof TokenManager) {
+            return $this->tokenManager->getToken();
+        }
+
+        try {
+            return $this->tokenManager->getAccessToken()->getToken();
+        } catch (TokenRequestException|InvalidTokenResponseException $e) {
+            $message = 'Unable to authenticate with Google: '.$e->getMessage();
+
+            throw null === ($response = $e->getResponse()) ? new TransportException($message, 0, $e) : new HttpTransportException($message, $response, 0, $e);
         }
     }
 

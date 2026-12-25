@@ -11,6 +11,9 @@
 
 namespace Symfony\Component\Mailer\Bridge\MicrosoftGraph\Tests;
 
+use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\IgnoreDeprecations;
+use PHPUnit\Framework\Attributes\RunInSeparateProcess;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Clock\Test\ClockSensitiveTrait;
 use Symfony\Component\HttpClient\MockHttpClient;
@@ -18,11 +21,22 @@ use Symfony\Component\HttpClient\Response\JsonMockResponse;
 use Symfony\Component\HttpClient\Response\MockResponse;
 use Symfony\Component\Mailer\Bridge\MicrosoftGraph\TokenManager;
 use Symfony\Component\Mailer\Exception\HttpTransportException;
+use Symfony\Component\Security\OAuth\TokenProvider;
 use Symfony\Contracts\HttpClient\ResponseInterface;
 
+#[Group('legacy')]
+#[IgnoreDeprecations]
 class TokenManagerTest extends TestCase
 {
     use ClockSensitiveTrait;
+
+    #[RunInSeparateProcess]
+    public function testTheClassIsDeprecated()
+    {
+        $this->expectUserDeprecationMessage(\sprintf('Since symfony/microsoft-graph-mailer 8.3: The "%s" class is deprecated, use "%s" instead.', TokenManager::class, TokenProvider::class));
+
+        class_exists(TokenManager::class);
+    }
 
     public function testTokenRetrieved()
     {

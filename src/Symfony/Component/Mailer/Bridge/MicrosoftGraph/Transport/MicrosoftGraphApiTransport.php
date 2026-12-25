@@ -16,10 +16,14 @@ use Psr\Log\LoggerInterface;
 use Symfony\Component\Mailer\Bridge\MicrosoftGraph\TokenManager;
 use Symfony\Component\Mailer\Envelope;
 use Symfony\Component\Mailer\Exception\HttpTransportException;
+use Symfony\Component\Mailer\Exception\TransportException;
 use Symfony\Component\Mailer\SentMessage;
 use Symfony\Component\Mailer\Transport\AbstractApiTransport;
 use Symfony\Component\Mime\Address;
 use Symfony\Component\Mime\Email;
+use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
+use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
+use Symfony\Component\Security\OAuth\TokenProviderInterface;
 use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 use Symfony\Contracts\HttpClient\ResponseInterface;
@@ -29,17 +33,22 @@ class MicrosoftGraphApiTransport extends AbstractApiTransport
     private const USER_ENDPOINT = '%s/v1.0/users/%s/sendMail';
 
     /**
-     * @param string $graphEndpoint Graph API URL to which to POST emails
-     * @param bool   $noSave        Whether the skip saving the send message in the Sent Items box
+     * @param string                              $graphEndpoint Graph API URL to which to POST emails
+     * @param TokenManager|TokenProviderInterface $tokenManager  The provider of the access tokens; a TokenManager is deprecated
+     * @param bool                                $noSave        Whether the skip saving the send message in the Sent Items box
      */
     public function __construct(
         private readonly string $graphEndpoint,
-        private readonly TokenManager $tokenManager,
+        private readonly TokenManager|TokenProviderInterface $tokenManager,
         private readonly bool $noSave,
         ?HttpClientInterface $client = null,
         ?EventDispatcherInterface $dispatcher = null,
         ?LoggerInterface $logger = null,
     ) {
+        if ($tokenManager instanceof TokenManager) {
+            trigger_deprecation('symfony/microsoft-graph-mailer', '8.3', 'Passing a "%s" to "%s()" is deprecated, pass a "%s" instead.', 'Symfony\Component\Mailer\Bridge\MicrosoftGraph\TokenManager', __METHOD__, TokenProviderInterface::class);
+        }
+
         parent::__construct($client, $dispatcher, $logger);
     }
 
@@ -55,7 +64,7 @@ class MicrosoftGraphApiTransport extends AbstractApiTransport
 
         $response = $this->client->request('POST', $endpoint, [
             'json' => $payload,
-            'auth_bearer' => $this->tokenManager->getToken(),
+            'auth_bearer' => $this->getAccessToken(),
         ]);
 
         try {
@@ -69,6 +78,24 @@ class MicrosoftGraphApiTransport extends AbstractApiTransport
         }
 
         return $response;
+    }
+
+    /**
+     * A token the server refused is reported with the response of the token endpoint, when there is one.
+     */
+    private function getAccessToken(): string
+    {
+        if ($this->tokenManager instanceof TokenManager) {
+            return $this->tokenManager->getToken();
+        }
+
+        try {
+            return $this->tokenManager->getAccessToken()->getToken();
+        } catch (TokenRequestException|InvalidTokenResponseException $e) {
+            $message = 'Unable to authenticate with Microsoft Graph: '.$e->getMessage();
+
+            throw null === ($response = $e->getResponse()) ? new TransportException($message, 0, $e) : new HttpTransportException($message, $response, 0, $e);
+        }
     }
 
     private function getPayload(Email $email, Envelope $envelope): array

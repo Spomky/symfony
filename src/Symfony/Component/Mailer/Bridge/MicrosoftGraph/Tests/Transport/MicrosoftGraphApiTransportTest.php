@@ -12,16 +12,24 @@
 namespace Symfony\Component\Mailer\Bridge\MicrosoftGraph\Tests\Transport;
 
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpClient\MockHttpClient;
+use Symfony\Component\HttpClient\Response\JsonMockResponse;
 use Symfony\Component\HttpClient\Response\MockResponse;
-use Symfony\Component\Mailer\Bridge\MicrosoftGraph\Tests\TokenManagerMock;
+use Symfony\Component\Mailer\Bridge\MicrosoftGraph\TokenManager;
 use Symfony\Component\Mailer\Bridge\MicrosoftGraph\Transport\MicrosoftGraphApiTransport;
 use Symfony\Component\Mailer\Envelope;
 use Symfony\Component\Mailer\Exception\HttpTransportException;
+use Symfony\Component\Mailer\Exception\TransportException;
 use Symfony\Component\Mime\Address;
 use Symfony\Component\Mime\Email;
 use Symfony\Component\Mime\Part\DataPart;
+use Symfony\Component\Security\OAuth\AccessToken;
+use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
+use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
+use Symfony\Component\Security\OAuth\TokenProviderInterface;
 use Symfony\Contracts\HttpClient\ResponseInterface;
 
 class MicrosoftGraphApiTransportTest extends TestCase
@@ -36,7 +44,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
     {
         return [
             [
-                new MicrosoftGraphApiTransport('graph.ms.com', new TokenManagerMock(), false),
+                new MicrosoftGraphApiTransport('graph.ms.com', self::createTokenProvider(), false),
                 'microsoftgraph+api://graph.ms.com',
             ],
         ];
@@ -82,7 +90,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
             return new MockResponse('', ['http_code' => 202]);
         });
 
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), false, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), false, $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -114,7 +122,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
             return new MockResponse('', ['http_code' => 202]);
         });
 
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), false, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), false, $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -138,7 +146,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
             return new MockResponse('', ['http_code' => 202]);
         });
 
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), false, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), false, $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -164,7 +172,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
             return new MockResponse('', ['http_code' => 202]);
         });
 
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), false, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), false, $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -192,7 +200,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
             return new MockResponse('', ['http_code' => 202]);
         });
 
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), false, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), false, $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -214,7 +222,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
             return new MockResponse('', ['http_code' => 202]);
         });
 
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), false, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), false, $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -237,7 +245,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
             return new MockResponse('', ['http_code' => 202]);
         });
 
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), false, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), false, $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -273,7 +281,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
             return new MockResponse('', ['http_code' => 202]);
         });
 
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), true, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), true, $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -300,7 +308,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
             return new MockResponse('', ['http_code' => 202]);
         });
 
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), true, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), true, $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -324,7 +332,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
 
             return new MockResponse('', ['http_code' => 202]);
         });
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), true, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), true, $client);
         $mail = new Email();
         $mail->subject('Hello!')
             ->to(new Address('bob@symfony.com', 'Bob'))
@@ -367,7 +375,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
             return new MockResponse('', ['http_code' => 202]);
         });
 
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), true, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), true, $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -394,7 +402,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
             return new MockResponse('', ['http_code' => 202]);
         });
 
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), true, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), true, $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -419,7 +427,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
     {
         $client = new MockHttpClient(static fn (): ResponseInterface => new MockResponse('', ['http_code' => 503]));
 
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), true, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), true, $client);
 
         $mail = new Email();
         $mail->subject('Hello!')
@@ -442,7 +450,7 @@ class MicrosoftGraphApiTransportTest extends TestCase
 
             return new MockResponse('', ['http_code' => 202]);
         });
-        $transport = new MicrosoftGraphApiTransport('graph', new TokenManagerMock(), false, $client);
+        $transport = new MicrosoftGraphApiTransport('graph', self::createTokenProvider(), false, $client);
         $mail = (new Email())
             ->from('jane%40example.org/messages/1/forward#@symfony.com')
             ->to('bob@symfony.com')
@@ -452,5 +460,106 @@ class MicrosoftGraphApiTransportTest extends TestCase
         $transport->send($mail);
 
         $this->assertSame('https://graph/v1.0/users/jane%2540example.org%2Fmessages%2F1%2Fforward%23@symfony.com/sendMail', $requestedUrl);
+    }
+
+    #[Group('legacy')]
+    #[IgnoreDeprecations]
+    public function testSendsTheTokenOfADeprecatedTokenManager()
+    {
+        $this->expectUserDeprecationMessage(\sprintf('Since symfony/microsoft-graph-mailer 8.3: Passing a "%s" to "%s::__construct()" is deprecated, pass a "%s" instead.', TokenManager::class, MicrosoftGraphApiTransport::class, TokenProviderInterface::class));
+
+        $tokenManager = new TokenManager('graph', 'auth', 'tenant', 'client', 'key', new MockHttpClient(new JsonMockResponse(['access_token' => 'LEGACYTOKEN', 'expires_in' => 3599])));
+        $client = new MockHttpClient(function (string $method, string $url, array $options): ResponseInterface {
+            $this->assertSame('Authorization: Bearer LEGACYTOKEN', $options['normalized_headers']['authorization'][0]);
+
+            return new MockResponse('', ['http_code' => 202]);
+        });
+
+        (new MicrosoftGraphApiTransport('graph', $tokenManager, false, $client))->send(self::createEmail());
+    }
+
+    public function testARefusedTokenRequestIsReportedWithTheResponseOfTheTokenEndpoint()
+    {
+        $tokenResponse = new MockResponse('{"error": "invalid_client"}', ['http_code' => 401]);
+        $client = new MockHttpClient(static fn (): never => throw new \LogicException('No email can be sent without a token.'));
+        $transport = new MicrosoftGraphApiTransport('graph', self::createFailingTokenProvider(new TokenRequestException('The token endpoint refused the request.', 'invalid_client', null, null, $tokenResponse)), false, $client);
+
+        try {
+            $transport->send(self::createEmail());
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', HttpTransportException::class));
+        } catch (HttpTransportException $e) {
+            $this->assertSame('Unable to authenticate with Microsoft Graph: The token endpoint refused the request.', $e->getMessage());
+            $this->assertSame($tokenResponse, $e->getResponse());
+            $this->assertInstanceOf(TokenRequestException::class, $e->getPrevious());
+        }
+    }
+
+    public function testAnUnusableTokenResponseIsReportedWithTheResponseOfTheTokenEndpoint()
+    {
+        $tokenResponse = new MockResponse('{}');
+        $transport = new MicrosoftGraphApiTransport('graph', self::createFailingTokenProvider(new InvalidTokenResponseException('The token endpoint answered without an "access_token".', $tokenResponse)), false, new MockHttpClient());
+
+        try {
+            $transport->send(self::createEmail());
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', HttpTransportException::class));
+        } catch (HttpTransportException $e) {
+            $this->assertSame($tokenResponse, $e->getResponse());
+            $this->assertInstanceOf(InvalidTokenResponseException::class, $e->getPrevious());
+        }
+    }
+
+    public function testATokenRequestThatGotNoResponseIsATransportFailure()
+    {
+        $transport = new MicrosoftGraphApiTransport('graph', self::createFailingTokenProvider(new TokenRequestException('The token request failed.')), false, new MockHttpClient());
+
+        try {
+            $transport->send(self::createEmail());
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', TransportException::class));
+        } catch (TransportException $e) {
+            $this->assertNotInstanceOf(HttpTransportException::class, $e);
+            $this->assertSame('Unable to authenticate with Microsoft Graph: The token request failed.', $e->getMessage());
+        }
+    }
+
+    private static function createTokenProvider(): TokenProviderInterface
+    {
+        return new class implements TokenProviderInterface {
+            public function getAccessToken(): AccessToken
+            {
+                return new AccessToken('ACCESSTOKEN', 'Bearer');
+            }
+
+            public function invalidate(AccessToken $token): void
+            {
+            }
+        };
+    }
+
+    private static function createFailingTokenProvider(\Throwable $exception): TokenProviderInterface
+    {
+        return new class($exception) implements TokenProviderInterface {
+            public function __construct(
+                private readonly \Throwable $exception,
+            ) {
+            }
+
+            public function getAccessToken(): AccessToken
+            {
+                throw $this->exception;
+            }
+
+            public function invalidate(AccessToken $token): void
+            {
+            }
+        };
+    }
+
+    private static function createEmail(): Email
+    {
+        return (new Email())
+            ->subject('Hello!')
+            ->to(new Address('bob@symfony.com', 'Bob'))
+            ->from(new Address('fabpot@symfony.com', 'Fabien'))
+            ->text('Hello There!');
     }
 }

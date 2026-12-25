@@ -22,6 +22,7 @@ use Symfony\Component\DependencyInjection\Attribute\Target;
 use Symfony\Component\DependencyInjection\Compiler\AutowirePass;
 use Symfony\Component\DependencyInjection\Compiler\MergeExtensionConfigurationPass;
 use Symfony\Component\DependencyInjection\Compiler\RemoveMissingDependenciesPass as ContainerRemoveMissingDependenciesPass;
+use Symfony\Component\DependencyInjection\Compiler\ResolveChildDefinitionsPass;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 use Symfony\Component\DependencyInjection\Kernel\AbstractKernel;
@@ -448,6 +449,20 @@ class MailerBundleTest extends TestCase
             'kernel.test_state' => [['method' => 'clear']],
             'container.remove_if_missing' => [['service' => 'cache.app']],
         ], $pool->getTags());
+    }
+
+    #[TestWith(['gmail'])]
+    #[TestWith(['microsoftgraph'])]
+    public function testTheOAuthTransportFactoriesGetTheTokenPoolAndTheLockFactory(string $name)
+    {
+        $container = $this->load([]);
+        new ContainerRemoveMissingDependenciesPass()->process($container);
+        new ResolveChildDefinitionsPass()->process($container);
+
+        $arguments = $container->getDefinition('mailer.transport_factory.'.$name)->getArguments();
+        $this->assertCount(5, $arguments);
+        $this->assertEquals(new Reference('cache.oauth', ContainerInterface::NULL_ON_INVALID_REFERENCE), $arguments[3]);
+        $this->assertEquals(new Reference('lock.factory', ContainerInterface::NULL_ON_INVALID_REFERENCE), $arguments[4]);
     }
 
     #[TestWith([false])]

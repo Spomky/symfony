@@ -230,6 +230,11 @@ Lock
 
    Tables on MySQL, Oracle and SQLite can be kept as they are, since their column can store timestamps until 2106 at least.
 
+Mailer
+------
+
+ * Deprecate the `TokenManager` classes of the Google and MicrosoftGraph bridges, pass a `TokenProviderInterface` of the `symfony/security-oauth` package to `GmailApiTransport` and `MicrosoftGraphApiTransport` instead
+
 Messenger
 ---------
 

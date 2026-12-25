@@ -13,9 +13,15 @@ namespace Symfony\Component\Mailer\Bridge\MicrosoftGraph;
 
 use Symfony\Component\Clock\DatePoint;
 use Symfony\Component\Mailer\Exception\HttpTransportException;
+use Symfony\Component\Security\OAuth\TokenProvider;
 use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 
+trigger_deprecation('symfony/microsoft-graph-mailer', '8.3', 'The "%s" class is deprecated, use "%s" instead.', 'Symfony\Component\Mailer\Bridge\MicrosoftGraph\TokenManager', TokenProvider::class);
+
+/**
+ * @deprecated since Symfony 8.3, use TokenProvider from symfony/security-oauth instead
+ */
 class TokenManager
 {
     private ?string $token = null;

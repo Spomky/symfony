@@ -14,13 +14,18 @@ namespace Symfony\Component\Mailer\Bridge\Google;
 use Symfony\Component\Clock\DatePoint;
 use Symfony\Component\Mailer\Exception\HttpTransportException;
 use Symfony\Component\Mailer\Exception\InvalidArgumentException;
+use Symfony\Component\Security\OAuth\TokenProvider;
 use Symfony\Contracts\HttpClient\Exception\TransportExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
+
+trigger_deprecation('symfony/google-mailer', '8.3', 'The "%s" class is deprecated, use "%s" instead.', 'Symfony\Component\Mailer\Bridge\Google\TokenManager', TokenProvider::class);
 
 /**
  * Manages OAuth2 tokens for Google service accounts using JWT authentication.
  *
  * @author Pascal CESCON <pascal.cescon@gmail.com>
+ *
+ * @deprecated since Symfony 8.3, use TokenProvider from symfony/security-oauth instead
  */
 final class TokenManager
 {

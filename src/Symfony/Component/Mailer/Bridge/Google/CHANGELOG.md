@@ -1,6 +1,12 @@
 CHANGELOG
 =========
 
+8.3
+---
+
+ * Deprecate `TokenManager`, pass a `TokenProviderInterface` of `symfony/security-oauth` to `GmailApiTransport` instead
+ * Add the `$pool` and `$lockFactory` arguments to `GmailTransportFactory`
+
 8.2
 ---
 

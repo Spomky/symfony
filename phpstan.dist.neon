@@ -80,6 +80,12 @@ parameters:
         -
             identifier: class.extendsFinalByPhpDoc
             path: src/Symfony/Component/HttpKernel/DependencyInjection/ServicesResetter.php
+        # the Gmail and Microsoft Graph transports accept the deprecated TokenManager until 9.0
+        -
+            message: '#deprecated class Symfony\\Component\\Mailer\\Bridge\\(Google|MicrosoftGraph)\\TokenManager:#'
+            paths:
+                - src/Symfony/Component/Mailer/Bridge/Google/Transport/GmailApiTransport.php
+                - src/Symfony/Component/Mailer/Bridge/MicrosoftGraph/Transport/MicrosoftGraphApiTransport.php
         # the schema-API guards every DBAL integration carries, kept in step with Cache, Lock and
         # Messenger; they go away together, once doctrine/dbal ^4.5 and doctrine/orm >= 3.6.8 are the minimum
         -

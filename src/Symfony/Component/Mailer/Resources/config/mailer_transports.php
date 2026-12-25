@@ -93,4 +93,13 @@ return static function (ContainerConfigurator $container) {
                 ->parent('mailer.transport_factory.abstract')
                 ->tag('mailer.transport_factory');
     }
+
+    foreach (['gmail', 'microsoftgraph'] as $name) {
+        $container->services()
+            ->get('mailer.transport_factory.'.$name)
+                ->args([
+                    service('cache.oauth')->nullOnInvalid(),
+                    service('lock.factory')->nullOnInvalid(),
+                ]);
+    }
 };
