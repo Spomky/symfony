@@ -1,6 +1,12 @@
 CHANGELOG
 =========
 
+8.3
+---
+
+ * [BC BREAK] Refuse the `ssl=false` DSN option unless the host is a loopback one, such as `localhost`
+ * Add the `$tokenProvider` argument to `OrangeSmsTransport`, and the `$pool` and `$lockFactory` arguments to `OrangeSmsTransportFactory`
+
 8.2
 ---
 

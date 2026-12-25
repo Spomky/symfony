@@ -133,6 +133,12 @@ return static function (ContainerConfigurator $container) {
     }
 
     $container->services()
+        ->get('notifier.transport_factory.orange-sms')
+            ->args([
+                service('cache.oauth')->nullOnInvalid(),
+                service('lock.factory')->nullOnInvalid(),
+            ])
+
         ->set('notifier.transport_factory.amazon-sns', Bridge\AmazonSns\AmazonSnsTransportFactory::class)
             ->parent('notifier.transport_factory.abstract')
             ->tag('texter.transport_factory')

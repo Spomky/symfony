@@ -244,6 +244,11 @@ Messenger
  * The Redis transport now requires permission to execute `EVAL` when keeping messages alive or releasing them.
    If you restrict Redis commands using ACLs, allow `EVAL` (`+eval`) for the transport user.
 
+Notifier
+--------
+
+ * [BC BREAK] The OrangeSms bridge refuses the `ssl=false` DSN option unless the host is a loopback one, such as `localhost`, `127.0.0.1`, `::1` or a `.localhost` name, since the client credentials would be sent in clear
+
 Process
 -------
 

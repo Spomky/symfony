@@ -11,19 +11,33 @@
 
 namespace Symfony\Component\Notifier\Bridge\OrangeSms;
 
+use Symfony\Component\Notifier\Exception\InvalidArgumentException;
+use Symfony\Component\Notifier\Exception\RuntimeException;
 use Symfony\Component\Notifier\Exception\TransportException;
 use Symfony\Component\Notifier\Exception\UnsupportedMessageTypeException;
 use Symfony\Component\Notifier\Message\MessageInterface;
 use Symfony\Component\Notifier\Message\SentMessage;
 use Symfony\Component\Notifier\Message\SmsMessage;
 use Symfony\Component\Notifier\Transport\AbstractTransport;
+use Symfony\Component\Security\OAuth\ClientAuthentication\ClientSecretBasic;
+use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException as OAuthInvalidArgumentException;
+use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
+use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
+use Symfony\Component\Security\OAuth\Grant\ClientCredentialsGrant;
+use Symfony\Component\Security\OAuth\TokenEndpoint;
+use Symfony\Component\Security\OAuth\TokenProvider;
+use Symfony\Component\Security\OAuth\TokenProviderInterface;
 use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
+use Symfony\Contracts\HttpClient\Exception\ExceptionInterface as HttpClientExceptionInterface;
 use Symfony\Contracts\HttpClient\HttpClientInterface;
 
 final class OrangeSmsTransport extends AbstractTransport
 {
     protected const HOST = 'api.orange.com';
 
+    /**
+     * @param ?TokenProviderInterface $tokenProvider The provider of the access tokens; without one, a token is requested with the client credentials for each SMS
+     */
     public function __construct(
         private string $clientID,
         #[\SensitiveParameter] private string $clientSecret,
@@ -31,6 +45,7 @@ final class OrangeSmsTransport extends AbstractTransport
         private ?string $senderName = null,
         ?HttpClientInterface $client = null,
         ?EventDispatcherInterface $dispatcher = null,
+        private ?TokenProviderInterface $tokenProvider = null,
     ) {
         parent::__construct($client, $dispatcher);
     }
@@ -87,25 +102,34 @@ final class OrangeSmsTransport extends AbstractTransport
         return new SentMessage($message, (string) $this);
     }
 
+    /**
+     * A token the server refused is reported with the response of the token endpoint.
+     * A request the HTTP client could not send at all is reported with the exception of the HTTP client.
+     */
     private function getAccessToken(): string
     {
-        $endpoint = \sprintf('%s://%s/oauth/v3/token', $this->getHttpScheme(), $this->getEndpoint());
-        $headers = [
-            'Content-Type' => 'application/x-www-form-urlencoded',
-            'Accept' => 'application/json',
-        ];
-        $args = ['grant_type' => 'client_credentials'];
+        try {
+            return ($this->tokenProvider ?? $this->createTokenProvider())->getAccessToken()->getToken();
+        } catch (TokenRequestException|InvalidTokenResponseException $e) {
+            if (null !== $response = $e->getResponse()) {
+                throw new TransportException('Failed to get Orange access token: '.$e->getMessage(), $response, 0, $e);
+            }
 
-        $response = $this->client->request('POST', $endpoint, [
-            'auth_basic' => [$this->clientID, $this->clientSecret],
-            'headers' => $headers,
-            'body' => $args,
-        ]);
+            throw $e->getPrevious() instanceof HttpClientExceptionInterface ? $e->getPrevious() : new RuntimeException('Failed to get Orange access token: '.$e->getMessage(), 0, $e);
+        }
+    }
 
-        if (200 !== $response->getStatusCode()) {
-            throw new TransportException('Failed to get Orange access token.', $response);
+    /**
+     * Builds a provider that keeps no token, for a transport built without one.
+     */
+    private function createTokenProvider(): TokenProviderInterface
+    {
+        try {
+            $tokenEndpoint = new TokenEndpoint($this->client, \sprintf('%s://%s/oauth/v3/token', $this->getHttpScheme(), $this->getEndpoint()), $this->clientID, new ClientSecretBasic($this->clientSecret));
+        } catch (OAuthInvalidArgumentException $e) {
+            throw new InvalidArgumentException($e->getMessage(), 0, $e);
         }
 
-        return $response->toArray()['access_token'];
+        return new TokenProvider($tokenEndpoint, new ClientCredentialsGrant(), null);
     }
 }

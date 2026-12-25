@@ -17,6 +17,7 @@ use PHPUnit\Framework\TestCase;
 use Symfony\Component\DependencyInjection\Attribute\Target;
 use Symfony\Component\DependencyInjection\Compiler\AutowirePass;
 use Symfony\Component\DependencyInjection\Compiler\RemoveMissingDependenciesPass as ContainerRemoveMissingDependenciesPass;
+use Symfony\Component\DependencyInjection\Compiler\ResolveChildDefinitionsPass;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\ContainerInterface;
 use Symfony\Component\DependencyInjection\Definition;
@@ -199,6 +200,17 @@ class NotifierBundleTest extends TestCase
             $name = strtolower(preg_replace('/(.)([A-Z])/', '$1-$2', $bridge));
             $this->assertTrue($container->hasDefinition('notifier.transport_factory.'.$name), \sprintf('Did you forget to add the "%s" transport factory to the $classToServices array in NotifierBundle?', $bridge));
         }
+    }
+
+    public function testTheOrangeSmsTransportFactoryGetsTheTokenPoolAndTheLockFactory()
+    {
+        $container = $this->load();
+        new ResolveChildDefinitionsPass()->process($container);
+
+        $arguments = $container->getDefinition('notifier.transport_factory.orange-sms')->getArguments();
+        $this->assertCount(4, $arguments);
+        $this->assertEquals(new Reference('cache.oauth', ContainerInterface::NULL_ON_INVALID_REFERENCE), $arguments[2]);
+        $this->assertEquals(new Reference('lock.factory', ContainerInterface::NULL_ON_INVALID_REFERENCE), $arguments[3]);
     }
 
     public function testTheNotificationLoggerListenerIsResettable()
