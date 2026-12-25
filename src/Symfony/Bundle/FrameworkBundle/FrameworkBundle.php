@@ -84,6 +84,7 @@ use Symfony\Component\Routing\DependencyInjection\RoutingResolverPass;
 use Symfony\Component\Routing\RouterBundle;
 use Symfony\Component\Runtime\SymfonyRuntime;
 use Symfony\Component\Scheduler\SchedulerBundle;
+use Symfony\Component\Security\OAuth\SecurityOAuthBundle;
 use Symfony\Component\Semaphore\SemaphoreBundle;
 use Symfony\Component\Serializer\SerializerBundle;
 use Symfony\Component\Translation\TranslationBundle;
@@ -145,6 +146,7 @@ class_exists(Registry::class);
 #[RequiredBundle(ObjectMapperBundle::class, ignoreOnInvalid: true)]
 #[RequiredBundle(KeyManagementBundle::class, ignoreOnInvalid: true)]
 #[RequiredBundle(JsonSchemaBundle::class, ignoreOnInvalid: true)]
+#[RequiredBundle(SecurityOAuthBundle::class, ignoreOnInvalid: true)]
 class FrameworkBundle extends Bundle
 {
     public function boot(): void
@@ -196,6 +198,7 @@ class FrameworkBundle extends Bundle
             'rate_limiter' => 'symfony/rate-limiter',
             'remote_event' => 'symfony/remote-event',
             'scheduler' => 'symfony/scheduler',
+            'security_oauth' => 'symfony/security-oauth',
             'semaphore' => 'symfony/semaphore',
             'serializer' => 'symfony/serializer',
             'translation' => 'symfony/translation',
