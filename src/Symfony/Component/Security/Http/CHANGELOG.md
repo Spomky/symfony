@@ -5,6 +5,8 @@ CHANGELOG
 ---
 
  * Deprecate denying access to a request that matches an `access_control` rule requiring only `PUBLIC_ACCESS`, such requests will always be granted in 9.0
+ * Add `MtlsSenderConstraint`, to accept only the access tokens bound to the client certificate of the request (RFC 8705)
+ * Make `AccessTokenAuthenticator` refuse the access tokens bound to a client certificate when it has no sender constraint
 
 8.2
 ---

@@ -38,6 +38,7 @@ use Symfony\Component\Security\Http\AccessToken\ChainAccessTokenExtractor;
 use Symfony\Component\Security\Http\AccessToken\Dpop\DpopSenderConstraint;
 use Symfony\Component\Security\Http\AccessToken\FormEncodedBodyExtractor;
 use Symfony\Component\Security\Http\AccessToken\HeaderAccessTokenExtractor;
+use Symfony\Component\Security\Http\AccessToken\Mtls\MtlsSenderConstraint;
 use Symfony\Component\Security\Http\AccessToken\OAuth2\Oauth2TokenHandler;
 use Symfony\Component\Security\Http\AccessToken\Oidc\OidcTokenGenerator;
 use Symfony\Component\Security\Http\AccessToken\Oidc\OidcTokenHandler;
@@ -90,6 +91,12 @@ return static function (ContainerConfigurator $container) {
                 abstract_arg('proof lifetime'),
                 abstract_arg('allowed time drift'),
                 service('logger')->nullOnInvalid(),
+            ])
+
+        ->set('security.authenticator.access_token.sender_constraint.mtls', MtlsSenderConstraint::class)
+            ->abstract()
+            ->args([
+                abstract_arg('certificate source'),
             ])
 
         // the DPoP proofs already seen and the provider sessions that ended, which every server must share

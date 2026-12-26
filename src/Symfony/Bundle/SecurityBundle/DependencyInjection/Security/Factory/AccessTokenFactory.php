@@ -76,6 +76,10 @@ final class AccessTokenFactory extends AbstractFactory implements StatelessAuthe
             ->validate()
                 ->always(self::finalizeTokenHandler(...))
             ->end()
+            ->validate()
+                ->ifTrue(static fn (array $v): bool => $v['dpop']['enabled'] && $v['mtls']['enabled'])
+                ->thenInvalid('The "dpop" and "mtls" options cannot be enabled together.')
+            ->end()
         ;
 
         $builder = $node->children();
@@ -216,6 +220,21 @@ final class AccessTokenFactory extends AbstractFactory implements StatelessAuthe
                     ->end()
                 ->end()
             ->end()
+            ->arrayNode('mtls')
+                ->canBeEnabled()
+                ->info('Accepts only the access tokens bound to the client certificate of the request (RFC 8705, Section 3).')
+                ->validate()
+                    ->ifTrue(static fn (array $v): bool => $v['enabled'] && null === $v['certificate_source'])
+                    ->thenInvalid('The "certificate_source" option must be set when "mtls" is enabled.')
+                ->end()
+                ->children()
+                    ->enumNode('certificate_source')
+                        ->info('Where the client certificate is read: "header" for the "Client-Cert" header of RFC 9440, only from a trusted proxy, "server" for the "SSL_CLIENT_CERT" server variable.')
+                        ->values(['header', 'server'])
+                        ->defaultNull()
+                    ->end()
+                ->end()
+            ->end()
         ;
     }
 
@@ -234,8 +253,8 @@ final class AccessTokenFactory extends AbstractFactory implements StatelessAuthe
         $successHandler = isset($config['success_handler']) ? new Reference($this->createAuthenticationSuccessHandler($container, $firewallName, $config)) : null;
         $failureHandler = isset($config['failure_handler']) ? new Reference($this->createAuthenticationFailureHandler($container, $firewallName, $config)) : null;
         $authenticatorId = \sprintf('security.authenticator.access_token.%s', $firewallName);
-        $senderConstraintId = $this->createSenderConstraint($container, $firewallName, $config['dpop'], array_keys($config['token_handler'])[0]);
-        $extractorId = $this->createExtractor($container, $firewallName, $config['token_extractors'], null !== $senderConstraintId);
+        $senderConstraintId = $this->createSenderConstraint($container, $firewallName, $config['dpop'], $config['mtls'], array_keys($config['token_handler'])[0]);
+        $extractorId = $this->createExtractor($container, $firewallName, $config['token_extractors'], $config['dpop']['enabled']);
         $tokenHandlerId = $this->createTokenHandler($container, $firewallName, $config['token_handler'], $userProviderId);
 
         $container
@@ -246,7 +265,7 @@ final class AccessTokenFactory extends AbstractFactory implements StatelessAuthe
             ->replaceArgument(3, $successHandler)
             ->replaceArgument(4, $failureHandler)
             ->replaceArgument(5, $config['realm'])
-            ->replaceArgument(6, $resourceMetadataUri = isset($config['resource_metadata']) ? $this->createResourceMetadata($container, $firewallName, $config['resource_metadata'], $config['token_extractors'], $config['dpop'], $config['token_handler']) : null)
+            ->replaceArgument(6, $resourceMetadataUri = isset($config['resource_metadata']) ? $this->createResourceMetadata($container, $firewallName, $config['resource_metadata'], $config['token_extractors'], $config['dpop'], $config['mtls'], $config['token_handler']) : null)
             ->replaceArgument(7, $senderConstraintId ? new Reference($senderConstraintId) : null)
         ;
 
@@ -276,9 +295,21 @@ final class AccessTokenFactory extends AbstractFactory implements StatelessAuthe
      * @param string $tokenHandler The key of the configured token handler, which decides whether a bound
      *                             token can be recognized for one at all
      */
-    private function createSenderConstraint(ContainerBuilder $container, string $firewallName, array $config, string $tokenHandler): ?string
+    private function createSenderConstraint(ContainerBuilder $container, string $firewallName, array $dpop, array $mtls, string $tokenHandler): ?string
     {
-        if (!$config['enabled']) {
+        if ($mtls['enabled']) {
+            self::checkTokenHandlerReadsTheToken('mtls', $firewallName, $tokenHandler);
+
+            $senderConstraintId = \sprintf('security.authenticator.access_token.sender_constraint.mtls.%s', $firewallName);
+            $container
+                ->setDefinition($senderConstraintId, new ChildDefinition('security.authenticator.access_token.sender_constraint.mtls'))
+                ->replaceArgument(0, $mtls['certificate_source'])
+            ;
+
+            return $senderConstraintId;
+        }
+
+        if (!$dpop['enabled']) {
             return null;
         }
 
@@ -286,34 +317,42 @@ final class AccessTokenFactory extends AbstractFactory implements StatelessAuthe
             throw new InvalidConfigurationException('You cannot use the "dpop" option since "web-token/jwt-library" is not installed. Try running "composer require web-token/jwt-library".');
         }
 
-        if (\in_array($tokenHandler, self::HANDLERS_READING_NOTHING_OF_THE_TOKEN, true)) {
-            throw new InvalidConfigurationException(\sprintf('The "dpop" option of the "%s" firewall cannot be used with the "%s" token handler: an access token bound to a key names it in its own "cnf" claim (RFC 7800, Section 3.1), which this handler never reads, so every request would be refused. Use the "oidc" or the "oauth2" token handler, or one of your own putting the claims of the token on the user badge.', $firewallName, $tokenHandler));
-        }
+        self::checkTokenHandlerReadsTheToken('dpop', $firewallName, $tokenHandler);
 
         $senderConstraintId = \sprintf('security.authenticator.access_token.sender_constraint.dpop.%s', $firewallName);
         $container
             ->setDefinition($senderConstraintId, new ChildDefinition('security.authenticator.access_token.sender_constraint.dpop'))
-            ->replaceArgument(0, (new ChildDefinition('security.access_token_handler.oidc.signature'))->replaceArgument(0, $config['algorithms']))
-            ->replaceArgument(1, new Reference($config['cache']))
-            ->replaceArgument(3, $config['proof_lifetime'])
-            ->replaceArgument(4, $config['allowed_time_drift'])
+            ->replaceArgument(0, (new ChildDefinition('security.access_token_handler.oidc.signature'))->replaceArgument(0, $dpop['algorithms']))
+            ->replaceArgument(1, new Reference($dpop['cache']))
+            ->replaceArgument(3, $dpop['proof_lifetime'])
+            ->replaceArgument(4, $dpop['allowed_time_drift'])
         ;
 
         return $senderConstraintId;
     }
 
     /**
-     * @param array<string> $extractors
-     * @param bool          $senderConstrained Whether the tokens of this firewall are bound to what the request has to
-     *                                         prove possession of, which changes what the "header" extractor reads:
-     *                                         RFC 9449, Section 7.1 presents a bound token under the "DPoP" scheme
+     * A token handler reading nothing of the access token never hands its "cnf" claim over to the sender constraint.
      */
-    private function createExtractor(ContainerBuilder $container, string $firewallName, array $extractors, bool $senderConstrained = false): string
+    private static function checkTokenHandlerReadsTheToken(string $option, string $firewallName, string $tokenHandler): void
+    {
+        if (\in_array($tokenHandler, self::HANDLERS_READING_NOTHING_OF_THE_TOKEN, true)) {
+            throw new InvalidConfigurationException(\sprintf('The "%s" option of the "%s" firewall cannot be used with the "%s" token handler: an access token bound to a key names it in its own "cnf" claim (RFC 7800, Section 3.1), which this handler never reads, so every request would be refused. Use the "oidc" or the "oauth2" token handler, or one of your own putting the claims of the token on the user badge.', $option, $firewallName, $tokenHandler));
+        }
+    }
+
+    /**
+     * The header extractor of a DPoP firewall reads the scheme a bound token is presented under, whether it was
+     * named by its alias or by the service id the default carries.
+     *
+     * @param array<string> $extractors
+     * @param bool          $dpop       Whether the tokens of this firewall are DPoP-bound, which RFC 9449, Section 7.1
+     *                                  presents under the "DPoP" scheme
+     */
+    private function createExtractor(ContainerBuilder $container, string $firewallName, array $extractors, bool $dpop = false): string
     {
         $aliases = self::EXTRACTOR_ALIASES;
-        if ($senderConstrained) {
-            // the header extractor of such a firewall reads the scheme a bound token is presented under,
-            // whether it was named by its alias or by the service id the default carries
+        if ($dpop) {
             $aliases['header'] = $aliases[self::EXTRACTOR_ALIASES['header']] = 'security.access_token_extractor.dpop_header';
         }
 
@@ -335,15 +374,19 @@ final class AccessTokenFactory extends AbstractFactory implements StatelessAuthe
      * Registers the RFC 9728 metadata document of the firewall and the route serving it,
      * and returns the URL to advertise for it in the "WWW-Authenticate" header.
      *
+     * RFC 9728, Section 3.1: the well-known path is inserted between the host component and the path and query
+     * components, the terminating slash of the host removed first; an identifier that pins no origin leaves the
+     * URL to be resolved against the request. Every parameter the firewall configuration already carries is
+     * derived from it, so that the document keeps describing what the firewall enforces instead of a copy of it
+     * kept in sync by hand; a protocol feature added later derives its own the same way. A metadata parameter
+     * with zero values is omitted (RFC 9728, Section 3.2).
+     *
      * @param array<string> $extractors
      */
-    private function createResourceMetadata(ContainerBuilder $container, string $firewallName, array $config, array $extractors, array $dpop, array $tokenHandler): string
+    private function createResourceMetadata(ContainerBuilder $container, string $firewallName, array $config, array $extractors, array $dpop, array $mtls, array $tokenHandler): string
     {
         $parts = null === $config['resource'] ? [] : parse_url($config['resource']);
 
-        // RFC 9728, Section 3.1: the well-known path is inserted between the host component
-        // and the path and query components, the terminating slash of the host removed first;
-        // an identifier that pins no origin leaves the URL to be resolved against the request
         $origin = isset($parts['host']) ? $parts['scheme'].'://'.$parts['host'].(isset($parts['port']) ? ':'.$parts['port'] : '') : '';
         $path = self::WELL_KNOWN_PATH.rtrim($parts['path'] ?? '', '/');
         $uri = $origin.$path.(isset($parts['query']) ? '?'.$parts['query'] : '');
@@ -352,9 +395,6 @@ final class AccessTokenFactory extends AbstractFactory implements StatelessAuthe
         $paths[$firewallName] = $path;
         $container->setParameter('security.access_token.resource_metadata_paths', $paths);
 
-        // every parameter the firewall configuration already carries is derived from it, so
-        // that the document keeps describing what the firewall enforces instead of a copy of
-        // it kept in sync by hand; a protocol feature added later derives its own the same way
         $issuers = $tokenHandler['oidc']['issuers'] ?? (isset($tokenHandler['oauth2']['issuer']) ? [$tokenHandler['oauth2']['issuer']] : []);
         $metadata = [
             'resource' => $config['resource'],
@@ -366,12 +406,12 @@ final class AccessTokenFactory extends AbstractFactory implements StatelessAuthe
             'resource_documentation' => $config['resource_documentation'],
             'resource_policy_uri' => $config['resource_policy_uri'],
             'resource_tos_uri' => $config['resource_tos_uri'],
+            'tls_client_certificate_bound_access_tokens' => $mtls['enabled'] ?: null,
             'dpop_signing_alg_values_supported' => $dpop['enabled'] ? $dpop['algorithms'] : null,
             'dpop_bound_access_tokens_required' => $dpop['enabled'] ?: null,
         ];
 
         $controller = $container->getDefinition('security.authenticator.access_token.protected_resource_metadata_controller');
-        // RFC 9728, Section 3.2: a metadata parameter with zero values is omitted
         $controller->replaceArgument(0, $controller->getArgument(0) + [$firewallName => array_filter($metadata, static fn ($value): bool => null !== $value && [] !== $value)]);
 
         return $uri;

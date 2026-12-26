@@ -1,6 +1,11 @@
 CHANGELOG
 =========
 
+8.3
+---
+
+ * Add the `mtls` option to the `access_token` authenticator, to accept only the access tokens bound to the client certificate of the request (RFC 8705)
+
 8.2
 ---
 

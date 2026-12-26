@@ -27,12 +27,40 @@ use Symfony\Bundle\SecurityBundle\Tests\Functional\Bundle\AccessTokenBundle\Secu
 use Symfony\Component\Config\Definition\Exception\InvalidConfigurationException;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\MockResponse;
+use Symfony\Component\HttpFoundation\Request;
 use Symfony\Component\HttpFoundation\Response;
 use Symfony\Component\Security\Core\User\InMemoryUser;
 use Symfony\Component\Security\Http\Authenticator\AccessTokenAuthenticator;
 
 class AccessTokenTest extends AbstractWebTestCase
 {
+    /**
+     * A self-signed P-256 certificate made for these tests with the OpenSSL CLI, and its SHA-256 thumbprint as
+     * OpenSSL computes it.
+     */
+    private const CLIENT_CERTIFICATE = <<<'PEM'
+        -----BEGIN CERTIFICATE-----
+        MIIBiTCCAS+gAwIBAgIUelBb5c2RSR3uqiRENhb7h+AxvWgwCgYIKoZIzj0EAwIw
+        GTEXMBUGA1UEAwwOY2xpZW50LmV4YW1wbGUwIBcNMjYxMjI2MTY1NDQ1WhgPMjEy
+        NjEyMDIxNjU0NDVaMBkxFzAVBgNVBAMMDmNsaWVudC5leGFtcGxlMFkwEwYHKoZI
+        zj0CAQYIKoZIzj0DAQcDQgAEPLYYRy2j7sSMU3HHxVPtpaQwFMGcY2qgWNyaIgii
+        z/UCo/Fonp1AIlFZQaT5nXdxt93+bjaFDHtTfqqESrxviqNTMFEwHQYDVR0OBBYE
+        FFicmR4US8pnpEyhFnw63fjR8v8mMB8GA1UdIwQYMBaAFFicmR4US8pnpEyhFnw6
+        3fjR8v8mMA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgPVUpv+yk
+        ePSXTVmv/CqfGUetyu1y8m05e97RH1WBtegCIQCHC93YjeBTdY+95vFhyg+QB55y
+        mvK6u/p//iP4ZKmhtg==
+        -----END CERTIFICATE-----
+        PEM;
+
+    private const CLIENT_CERTIFICATE_THUMBPRINT = 'RwfvvLZzAvzL6r_KZbqWmCC6l-KlYxGlfki0AdSQW_k';
+
+    protected function tearDown(): void
+    {
+        Request::setTrustedProxies([], -1);
+
+        parent::tearDown();
+    }
+
     public function testNoTokenHandlerConfiguredShouldFail()
     {
         $this->expectException(InvalidConfigurationException::class);
@@ -647,6 +675,79 @@ class AccessTokenTest extends AbstractWebTestCase
     }
 
     #[RequiresPhpExtension('openssl')]
+    #[DataProvider('provideClientCertificates')]
+    public function testCertificateBoundTokenIsAcceptedWithItsCertificate(string $config, array $server)
+    {
+        $client = $this->createClient(['test_case' => 'AccessToken', 'root_config' => $config]);
+        $client->request('GET', '/foo', [], [], ['HTTP_AUTHORIZATION' => 'Bearer '.self::createCertificateBoundToken(self::CLIENT_CERTIFICATE_THUMBPRINT), ...$server]);
+
+        $this->assertSame(200, $client->getResponse()->getStatusCode());
+        $this->assertSame(['message' => 'Welcome @dunglas!'], json_decode($client->getResponse()->getContent(), true));
+    }
+
+    #[RequiresPhpExtension('openssl')]
+    #[DataProvider('provideClientCertificates')]
+    public function testCertificateBoundTokenIsRefusedWithAnotherCertificate(string $config, array $server)
+    {
+        $client = $this->createClient(['test_case' => 'AccessToken', 'root_config' => $config]);
+        $client->request('GET', '/foo', [], [], ['HTTP_AUTHORIZATION' => 'Bearer '.self::createCertificateBoundToken('udvcFCo2vltf6NVsT0-jCevW6_wG3dXfCg_MYhgPDtA'), ...$server]);
+
+        $this->assertSame(401, $client->getResponse()->getStatusCode());
+        $this->assertSame('Bearer realm="My API",error="invalid_token",error_description="Invalid credentials.",resource_metadata="http://localhost/.well-known/oauth-protected-resource"', $client->getResponse()->headers->get('WWW-Authenticate'));
+    }
+
+    public static function provideClientCertificates(): iterable
+    {
+        yield 'the "SSL_CLIENT_CERT" server variable' => ['config_mtls.yml', ['SSL_CLIENT_CERT' => self::CLIENT_CERTIFICATE]];
+        yield 'the "Client-Cert" header of a trusted proxy' => ['config_mtls_header.yml', ['HTTP_CLIENT_CERT' => ':'.preg_replace('/-----[A-Z ]+-----|\s/', '', self::CLIENT_CERTIFICATE).':']];
+    }
+
+    #[RequiresPhpExtension('openssl')]
+    public function testMtlsFirewallIgnoresTheClientCertHeaderOfAnUntrustedClient()
+    {
+        $client = $this->createClient(['test_case' => 'AccessToken', 'root_config' => 'config_mtls_header.yml']);
+        $client->request('GET', '/foo', [], [], [
+            'REMOTE_ADDR' => '192.0.2.1',
+            'HTTP_AUTHORIZATION' => 'Bearer '.self::createCertificateBoundToken(self::CLIENT_CERTIFICATE_THUMBPRINT),
+            'HTTP_CLIENT_CERT' => ':'.preg_replace('/-----[A-Z ]+-----|\s/', '', self::CLIENT_CERTIFICATE).':',
+        ]);
+
+        $this->assertSame(401, $client->getResponse()->getStatusCode());
+        $this->assertSame('Bearer realm="My API",error="invalid_token",error_description="Invalid credentials.",resource_metadata="http://localhost/.well-known/oauth-protected-resource"', $client->getResponse()->headers->get('WWW-Authenticate'));
+    }
+
+    #[RequiresPhpExtension('openssl')]
+    public function testMtlsFirewallRefusesATokenBoundToNothing()
+    {
+        $client = $this->createClient(['test_case' => 'AccessToken', 'root_config' => 'config_mtls.yml']);
+        $client->request('GET', '/foo', [], [], ['HTTP_AUTHORIZATION' => 'Bearer '.self::createCertificateBoundToken(null), 'SSL_CLIENT_CERT' => self::CLIENT_CERTIFICATE]);
+
+        $this->assertSame(401, $client->getResponse()->getStatusCode());
+        $this->assertSame('Bearer realm="My API",error="invalid_token",error_description="Invalid credentials.",resource_metadata="http://localhost/.well-known/oauth-protected-resource"', $client->getResponse()->headers->get('WWW-Authenticate'));
+    }
+
+    #[RequiresPhpExtension('openssl')]
+    public function testBearerFirewallRefusesACertificateBoundToken()
+    {
+        $client = $this->createClient(['test_case' => 'AccessToken', 'root_config' => 'config_oidc.yml']);
+        $client->request('GET', '/foo', [], [], ['HTTP_AUTHORIZATION' => 'Bearer '.self::createCertificateBoundToken(self::CLIENT_CERTIFICATE_THUMBPRINT), 'SSL_CLIENT_CERT' => self::CLIENT_CERTIFICATE]);
+
+        $this->assertSame(401, $client->getResponse()->getStatusCode());
+        $this->assertSame('Bearer realm="My API",error="invalid_token",error_description="Invalid credentials."', $client->getResponse()->headers->get('WWW-Authenticate'));
+    }
+
+    public function testTheResourceMetadataOfAnMtlsFirewallAnnouncesCertificateBoundTokens()
+    {
+        $client = $this->createClient(['test_case' => 'AccessToken', 'root_config' => 'config_mtls.yml', 'debug' => true]);
+        $client->request('GET', '/.well-known/oauth-protected-resource');
+
+        $this->assertSame(200, $client->getResponse()->getStatusCode());
+        $metadata = json_decode($client->getResponse()->getContent(), true);
+        $this->assertTrue($metadata['tls_client_certificate_bound_access_tokens']);
+        $this->assertArrayNotHasKey('dpop_bound_access_tokens_required', $metadata);
+    }
+
+    #[RequiresPhpExtension('openssl')]
     public function testOidcFailureWithJweEnforced()
     {
         $client = $this->createClient(['test_case' => 'AccessToken', 'root_config' => 'config_oidc_jwe.yml']);
@@ -997,6 +1098,20 @@ class AccessTokenTest extends AbstractWebTestCase
             'sub' => 'e21bf182-1538-406e-8ccb-e25a17aba39f',
             'username' => 'dunglas',
             'cnf' => ['jkt' => $key->toPublic()->thumbprint('sha256')],
+        ]);
+    }
+
+    private static function createCertificateBoundToken(?string $thumbprint): string
+    {
+        return self::createJws([
+            'iat' => time() - 1,
+            'nbf' => time() - 1,
+            'exp' => time() + 3600,
+            'iss' => 'https://www.example.com',
+            'aud' => 'Symfony OIDC',
+            'sub' => 'e21bf182-1538-406e-8ccb-e25a17aba39f',
+            'username' => 'dunglas',
+            ...(null === $thumbprint ? [] : ['cnf' => ['x5t#S256' => $thumbprint]]),
         ]);
     }
 

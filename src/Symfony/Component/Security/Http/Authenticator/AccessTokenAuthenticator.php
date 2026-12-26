@@ -57,9 +57,11 @@ class AccessTokenAuthenticator implements AuthenticatorInterface, FallbackAuthen
      * @param string|null                    $resourceMetadataUri The URL of the RFC 9728 protected resource metadata document to advertise
      *                                                            in the "WWW-Authenticate" header; a path is resolved against the request
      * @param SenderConstraintInterface|null $senderConstraint    What the request has to prove possession of, beyond holding the access
-     *                                                            token, for the token to be accepted (RFC 9449 for DPoP). Null accepts a
-     *                                                            token from whoever presents it, which is what a bearer token is
-     *                                                            (RFC 6750, Section 1), except a DPoP-bound one (RFC 9449, Section 7.2)
+     *                                                            token, for the token to be accepted (RFC 9449 for DPoP, RFC 8705 for
+     *                                                            mutual TLS). Null accepts a token from whoever presents it, which is
+     *                                                            what a bearer token is (RFC 6750, Section 1), except one bound to a
+     *                                                            DPoP key (RFC 9449, Section 7.2) or to a client certificate
+     *                                                            (RFC 8705, Section 3)
      */
     public function __construct(
         private readonly AccessTokenHandlerInterface $accessTokenHandler,
@@ -84,6 +86,10 @@ class AccessTokenAuthenticator implements AuthenticatorInterface, FallbackAuthen
         return null;
     }
 
+    /**
+     * The token says what it is bound to, and the request has to prove possession of it before anything is
+     * loaded on its behalf.
+     */
     public function authenticate(Request $request): Passport
     {
         $accessToken = $this->accessTokenExtractor->extractAccessToken($request);
@@ -94,12 +100,12 @@ class AccessTokenAuthenticator implements AuthenticatorInterface, FallbackAuthen
         $userBadge = $this->accessTokenHandler->getUserBadgeFrom($accessToken);
         $claims = $userBadge->getAttributes() ?? [];
 
-        // the token says what it is bound to, the request has to prove possession of it before anything
-        // is loaded on its behalf
         if ($this->senderConstraint) {
             $this->senderConstraint->check($request, $accessToken, $claims);
         } elseif (\is_array($claims['cnf'] ?? null) && isset($claims['cnf']['jkt'])) {
             throw new BadCredentialsException('The access token is bound to a DPoP key and cannot be used as a bearer token (RFC 9449, Section 7.2).');
+        } elseif (\is_array($claims['cnf'] ?? null) && isset($claims['cnf']['x5t#S256'])) {
+            throw new BadCredentialsException('The access token is bound to a client certificate and cannot be used as a bearer token (RFC 8705, Section 3).');
         }
 
         if ($this->userProvider && (null === $userBadge->getUserLoader() || $userBadge->getUserLoader() instanceof FallbackUserLoader)) {

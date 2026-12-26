@@ -1298,6 +1298,128 @@ class AccessTokenFactoryTest extends TestCase
         $this->assertArrayNotHasKey('dpop_bound_access_tokens_required', $metadata);
     }
 
+    #[DataProvider('provideConfigsWithoutMtls')]
+    public function testMtlsIsOffUnlessEnabled(array $config)
+    {
+        $container = $this->createContainerBuilder();
+        $factory = new AccessTokenFactory($this->createTokenHandlerFactories());
+        $config = $this->processConfig(['token_handler' => 'in_memory_token_handler_service_id', 'resource_metadata' => ['resource' => 'https://api.example.com'], ...$config], $factory);
+
+        $factory->createAuthenticator($container, 'firewall1', $config, 'userprovider');
+
+        $this->assertNull($container->getDefinition('security.authenticator.access_token.firewall1')->getArgument(7));
+        $this->assertFalse($container->hasDefinition('security.authenticator.access_token.sender_constraint.mtls.firewall1'));
+        $this->assertArrayNotHasKey('tls_client_certificate_bound_access_tokens', $container->getDefinition('security.authenticator.access_token.protected_resource_metadata_controller')->getArgument(0)['firewall1']);
+    }
+
+    public static function provideConfigsWithoutMtls(): iterable
+    {
+        yield 'absent' => [[]];
+        yield 'disabled' => [['mtls' => false]];
+        yield 'disabled with a certificate source' => [['mtls' => ['enabled' => false, 'certificate_source' => 'header']]];
+    }
+
+    #[DataProvider('provideCertificateSources')]
+    public function testMtlsBindsTheTokensOfTheFirewallToTheClientCertificate(string $source)
+    {
+        $container = $this->createContainerBuilder();
+        $factory = new AccessTokenFactory($this->createTokenHandlerFactories());
+        $config = $this->processConfig([
+            'token_handler' => 'in_memory_token_handler_service_id',
+            'mtls' => ['certificate_source' => $source],
+        ], $factory);
+
+        $factory->createAuthenticator($container, 'firewall1', $config, 'userprovider');
+
+        $senderConstraintId = 'security.authenticator.access_token.sender_constraint.mtls.firewall1';
+        $this->assertSame($senderConstraintId, (string) $container->getDefinition('security.authenticator.access_token.firewall1')->getArgument(7));
+        $this->assertSame('security.authenticator.access_token.sender_constraint.mtls', $container->getDefinition($senderConstraintId)->getParent());
+        $this->assertSame($source, $container->getDefinition($senderConstraintId)->getArgument(0));
+        $this->assertSame('security.access_token_extractor.header', (string) $container->getDefinition('security.authenticator.access_token.firewall1')->getArgument(1));
+        $this->assertSame($senderConstraintId, (string) $container->getDefinition('security.fallback_access_denied_handler.firewall1')->getArgument(3));
+        $this->assertFalse($container->hasDefinition('security.authenticator.access_token.sender_constraint.dpop.firewall1'));
+    }
+
+    public static function provideCertificateSources(): iterable
+    {
+        yield 'the header of a trusted proxy' => ['header'];
+        yield 'the server variable' => ['server'];
+    }
+
+    public function testMtlsRequiresACertificateSource()
+    {
+        $factory = new AccessTokenFactory($this->createTokenHandlerFactories());
+
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage('The "certificate_source" option must be set when "mtls" is enabled.');
+
+        $this->processConfig(['token_handler' => 'in_memory_token_handler_service_id', 'mtls' => true], $factory);
+    }
+
+    public function testMtlsRefusesAnUnknownCertificateSource()
+    {
+        $factory = new AccessTokenFactory($this->createTokenHandlerFactories());
+
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage('The value "env" is not allowed for path "access_token.mtls.certificate_source"');
+
+        $this->processConfig(['token_handler' => 'in_memory_token_handler_service_id', 'mtls' => ['certificate_source' => 'env']], $factory);
+    }
+
+    public function testDpopAndMtlsCannotBeEnabledTogether()
+    {
+        $factory = new AccessTokenFactory($this->createTokenHandlerFactories());
+
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage('The "dpop" and "mtls" options cannot be enabled together.');
+
+        $this->processConfig(['token_handler' => 'in_memory_token_handler_service_id', 'dpop' => true, 'mtls' => ['certificate_source' => 'server']], $factory);
+    }
+
+    #[DataProvider('provideTokenHandlersReadingNothingOfTheToken')]
+    public function testMtlsIsRefusedWithATokenHandlerThatReadsNothingOfTheToken(array $tokenHandler, string $key)
+    {
+        $container = $this->createContainerBuilder();
+        $factory = new AccessTokenFactory($this->createTokenHandlerFactories());
+        $config = $this->processConfig(['token_handler' => $tokenHandler, 'mtls' => ['certificate_source' => 'server']], $factory);
+
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage(\sprintf('The "mtls" option of the "firewall1" firewall cannot be used with the "%s" token handler: an access token bound to a key names it in its own "cnf" claim', $key));
+
+        $factory->createAuthenticator($container, 'firewall1', $config, 'userprovider');
+    }
+
+    #[DataProvider('provideTokenHandlersReadingTheToken')]
+    public function testMtlsIsAcceptedWithATokenHandlerReadingTheToken(array $tokenHandler)
+    {
+        $container = $this->createContainerBuilder();
+        $factory = new AccessTokenFactory($this->createTokenHandlerFactories());
+        $config = $this->processConfig(['token_handler' => $tokenHandler, 'mtls' => ['certificate_source' => 'server']], $factory);
+
+        $factory->createAuthenticator($container, 'firewall1', $config, 'userprovider');
+
+        $this->assertTrue($container->hasDefinition('security.authenticator.access_token.sender_constraint.mtls.firewall1'));
+    }
+
+    public function testTheResourceMetadataOfAnMtlsFirewallAnnouncesCertificateBoundTokens()
+    {
+        $container = $this->createContainerBuilder();
+        $factory = new AccessTokenFactory($this->createTokenHandlerFactories());
+        $config = $this->processConfig([
+            'token_handler' => 'in_memory_token_handler_service_id',
+            'mtls' => ['certificate_source' => 'header'],
+            'resource_metadata' => ['resource' => 'https://api.example.com'],
+        ], $factory);
+
+        $factory->createAuthenticator($container, 'firewall1', $config, 'userprovider');
+
+        $metadata = $container->getDefinition('security.authenticator.access_token.protected_resource_metadata_controller')->getArgument(0)['firewall1'];
+        $this->assertTrue($metadata['tls_client_certificate_bound_access_tokens']);
+        $this->assertSame(['header'], $metadata['bearer_methods_supported']);
+        $this->assertArrayNotHasKey('dpop_signing_alg_values_supported', $metadata);
+        $this->assertArrayNotHasKey('dpop_bound_access_tokens_required', $metadata);
+    }
+
     public function testNoResourceMetadataIsServedByDefault()
     {
         $container = $this->createContainerBuilder();

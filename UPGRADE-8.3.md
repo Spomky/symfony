@@ -253,6 +253,8 @@ Security
  * Deprecate denying access to a request that matches an `access_control` rule requiring only `PUBLIC_ACCESS`.
    Such requests are already granted without calling the voters on lazy firewalls; in 9.0 they will always be granted.
    Use a request listener to block them instead
+ * `AccessTokenAuthenticator` refuses an access token bound to a client certificate (`cnf.x5t#S256`, RFC 8705) when it has no sender constraint, as it already does for a DPoP-bound one.
+   Enable the `mtls` option of the `access_token` authenticator to accept such tokens
 
 Validator
 ---------

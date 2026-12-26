@@ -22,6 +22,7 @@ use Symfony\Component\Security\Http\AccessToken\AccessTokenExtractorInterface;
 use Symfony\Component\Security\Http\AccessToken\AccessTokenHandlerInterface;
 use Symfony\Component\Security\Http\AccessToken\Dpop\Exception\InvalidDpopProofException;
 use Symfony\Component\Security\Http\AccessToken\HeaderAccessTokenExtractor;
+use Symfony\Component\Security\Http\AccessToken\Mtls\MtlsSenderConstraint;
 use Symfony\Component\Security\Http\AccessToken\SenderConstraintInterface;
 use Symfony\Component\Security\Http\Authenticator\AccessTokenAuthenticator;
 use Symfony\Component\Security\Http\Authenticator\Debug\UnsupportedReasons;
@@ -294,6 +295,72 @@ class AccessTokenAuthenticatorTest extends TestCase
         $this->expectExceptionMessage('The access token is bound to a DPoP key and cannot be used as a bearer token (RFC 9449, Section 7.2).');
 
         $authenticator->authenticate(Request::create('/test', server: ['HTTP_AUTHORIZATION' => 'Bearer an-access-token']));
+    }
+
+    public function testACertificateBoundTokenIsRefusedWithoutSenderConstraint()
+    {
+        $accessTokenHandler = $this->createStub(AccessTokenHandlerInterface::class);
+        $accessTokenHandler
+            ->method('getUserBadgeFrom')
+            ->willReturn(new UserBadge('test', null, ['sub' => 'test', 'cnf' => ['x5t#S256' => 'a-thumbprint']]));
+
+        $authenticator = new AccessTokenAuthenticator($accessTokenHandler, new HeaderAccessTokenExtractor(), $this->userProvider);
+
+        $this->expectException(BadCredentialsException::class);
+        $this->expectExceptionMessage('The access token is bound to a client certificate and cannot be used as a bearer token (RFC 8705, Section 3).');
+
+        $authenticator->authenticate(Request::create('/test', 'GET', [], [], [], ['HTTP_AUTHORIZATION' => 'Bearer an-access-token']));
+    }
+
+    #[DataProvider('provideClaimsOfTokensBoundToNothing')]
+    public function testATokenBoundToNothingIsAcceptedWithoutSenderConstraint(array $claims)
+    {
+        $accessTokenHandler = $this->createStub(AccessTokenHandlerInterface::class);
+        $accessTokenHandler
+            ->method('getUserBadgeFrom')
+            ->willReturn(new UserBadge('test', null, $claims));
+
+        $authenticator = new AccessTokenAuthenticator($accessTokenHandler, new HeaderAccessTokenExtractor(), $this->userProvider);
+
+        $passport = $authenticator->authenticate(Request::create('/test', 'GET', [], [], [], ['HTTP_AUTHORIZATION' => 'Bearer an-access-token']));
+
+        $this->assertSame('test', $passport->getUser()->getUserIdentifier());
+    }
+
+    public static function provideClaimsOfTokensBoundToNothing(): iterable
+    {
+        yield 'no "cnf"' => [['sub' => 'test']];
+        yield 'a "cnf" naming neither a DPoP key nor a certificate' => [['sub' => 'test', 'cnf' => []]];
+    }
+
+    public function testARefusedCertificateBindingIsAnInvalidTokenUnderTheBearerScheme()
+    {
+        $accessTokenHandler = $this->createStub(AccessTokenHandlerInterface::class);
+        $accessTokenHandler
+            ->method('getUserBadgeFrom')
+            ->willReturn(new UserBadge('test', null, ['sub' => 'test', 'cnf' => ['x5t#S256' => 'a-thumbprint']]));
+
+        $authenticator = new AccessTokenAuthenticator(
+            $accessTokenHandler,
+            new HeaderAccessTokenExtractor(),
+            $this->userProvider,
+            null,
+            null,
+            'My API',
+            null,
+            new MtlsSenderConstraint('server'),
+        );
+        $request = Request::create('/test', 'GET', [], [], [], ['HTTP_AUTHORIZATION' => 'Bearer an-access-token']);
+
+        try {
+            $authenticator->authenticate($request);
+            $this->fail('The request presents no client certificate.');
+        } catch (BadCredentialsException $e) {
+            $response = $authenticator->onAuthenticationFailure($request, $e);
+        }
+
+        $this->assertSame(401, $response->getStatusCode());
+        $this->assertSame('Bearer realm="My API",error="invalid_token",error_description="Invalid credentials."', $response->headers->get('WWW-Authenticate'));
     }
 
     public function testTheChallengeOfAFirewallWithASenderConstraintNamesItsSchemeAndItsParameters()
