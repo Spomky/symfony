@@ -19,6 +19,7 @@ use Symfony\Component\Notifier\Message\MessageInterface;
 use Symfony\Component\Notifier\Message\SentMessage;
 use Symfony\Component\Notifier\Message\SmsMessage;
 use Symfony\Component\Notifier\Transport\AbstractTransport;
+use Symfony\Component\Security\OAuth\AccessToken;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientSecretBasic;
 use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException as OAuthInvalidArgumentException;
 use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
@@ -64,6 +65,9 @@ final class OrangeSmsTransport extends AbstractTransport
         return $message instanceof SmsMessage;
     }
 
+    /**
+     * A token of the provider that the API refuses with a 401 is invalidated, and the SMS is not sent again.
+     */
     public function doSend(MessageInterface $message): SentMessage
     {
         if (!$message instanceof SmsMessage) {
@@ -86,12 +90,17 @@ final class OrangeSmsTransport extends AbstractTransport
             $payload['outboundSMSMessageRequest']['senderName'] = urlencode($this->senderName);
         }
 
+        $token = $this->getAccessToken();
         $response = $this->client->request('POST', $endpoint, [
-            'auth_bearer' => $this->getAccessToken(),
+            'auth_bearer' => $token->getToken(),
             'json' => $payload,
         ]);
 
-        if (201 !== $response->getStatusCode()) {
+        if (201 !== $statusCode = $response->getStatusCode()) {
+            if (401 === $statusCode) {
+                $this->tokenProvider?->invalidate($token);
+            }
+
             $content = $response->toArray(false);
             $errorMessage = $content['requestError']['serviceException']['messageId'] ?? '';
             $errorInfo = $content['requestError']['serviceException']['text'] ?? '';
@@ -106,10 +115,10 @@ final class OrangeSmsTransport extends AbstractTransport
      * A token the server refused is reported with the response of the token endpoint.
      * A request the HTTP client could not send at all is reported with the exception of the HTTP client.
      */
-    private function getAccessToken(): string
+    private function getAccessToken(): AccessToken
     {
         try {
-            return ($this->tokenProvider ?? $this->createTokenProvider())->getAccessToken()->getToken();
+            return ($this->tokenProvider ?? $this->createTokenProvider())->getAccessToken();
         } catch (TokenRequestException|InvalidTokenResponseException $e) {
             if (null !== $response = $e->getResponse()) {
                 throw new TransportException('Failed to get Orange access token: '.$e->getMessage(), $response, 0, $e);

@@ -11,6 +11,7 @@
 
 namespace Symfony\Component\Notifier\Bridge\OrangeSms\Tests;
 
+use PHPUnit\Framework\Attributes\DataProvider;
 use Symfony\Component\HttpClient\Exception\TransportException as HttpClientTransportException;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\JsonMockResponse;
@@ -97,6 +98,68 @@ final class OrangeSmsTransportTest extends TransportTestCase
         $this->assertSame('Authorization: Bearer provided-token', $requests[1][2]['normalized_headers']['authorization'][0]);
     }
 
+    public function testInvalidatesTheTokenTheApiRefusesWithA401WithoutSendingAgain()
+    {
+        $token = new AccessToken('provided-token', 'Bearer');
+        $tokenProvider = $this->createMock(TokenProviderInterface::class);
+        $tokenProvider->expects($this->once())->method('getAccessToken')->willReturn($token);
+        $tokenProvider->expects($this->once())->method('invalidate')->with($this->identicalTo($token));
+        $client = new MockHttpClient([self::expiredCredentialsResponse()]);
+        $transport = (new OrangeSmsTransport('CLIENT_ID', 'CLIENT_SECRET', 'FROM', null, $client, null, $tokenProvider))->setHost('host.test');
+
+        try {
+            $transport->send(new SmsMessage('+243899999999', 'Hello World!'));
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', TransportException::class));
+        } catch (TransportException $e) {
+            $this->assertSame('Unable to send the SMS: "" ().', $e->getMessage());
+            $this->assertSame(401, $e->getResponse()->getStatusCode());
+        }
+
+        $this->assertSame(1, $client->getRequestsCount());
+    }
+
+    #[DataProvider('provideErrorsThatAreNotA401')]
+    public function testKeepsTheTokenOnAnotherError(int $statusCode)
+    {
+        $tokenProvider = $this->createMock(TokenProviderInterface::class);
+        $tokenProvider->method('getAccessToken')->willReturn(new AccessToken('provided-token', 'Bearer'));
+        $tokenProvider->expects($this->never())->method('invalidate');
+        $client = new MockHttpClient([new JsonMockResponse(['requestError' => ['serviceException' => ['messageId' => 'SVC0004', 'text' => 'No valid addresses provided in message part 1']]], ['http_code' => $statusCode])]);
+        $transport = (new OrangeSmsTransport('CLIENT_ID', 'CLIENT_SECRET', 'FROM', null, $client, null, $tokenProvider))->setHost('host.test');
+
+        try {
+            $transport->send(new SmsMessage('+243899999999', 'Hello World!'));
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', TransportException::class));
+        } catch (TransportException $e) {
+            $this->assertSame('Unable to send the SMS: "SVC0004" (No valid addresses provided in message part 1).', $e->getMessage());
+            $this->assertSame($statusCode, $e->getResponse()->getStatusCode());
+        }
+
+        $this->assertSame(1, $client->getRequestsCount());
+    }
+
+    public static function provideErrorsThatAreNotA401(): iterable
+    {
+        yield 'bad request' => [400];
+        yield 'forbidden' => [403];
+        yield 'service unavailable' => [503];
+    }
+
+    public function testReportsA401WithoutATokenProvider()
+    {
+        $client = new MockHttpClient([new JsonMockResponse(['token_type' => 'Bearer', 'access_token' => 'orange-token-1', 'expires_in' => 3600]), self::expiredCredentialsResponse()]);
+
+        try {
+            self::createTransport($client)->send(new SmsMessage('+243899999999', 'Hello World!'));
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', TransportException::class));
+        } catch (TransportException $e) {
+            $this->assertSame('Unable to send the SMS: "" ().', $e->getMessage());
+            $this->assertSame(401, $e->getResponse()->getStatusCode());
+        }
+
+        $this->assertSame(2, $client->getRequestsCount());
+    }
+
     public function testARefusedTokenRequestIsReportedWithTheResponseOfTheTokenEndpoint()
     {
         $transport = self::createTransport(new MockHttpClient(new JsonMockResponse(['error' => 'invalid_client'], ['http_code' => 401])));
@@ -177,6 +240,11 @@ final class OrangeSmsTransportTest extends TransportTestCase
 
             return new JsonMockResponse([], ['http_code' => 201]);
         });
+    }
+
+    private static function expiredCredentialsResponse(): JsonMockResponse
+    {
+        return new JsonMockResponse(['code' => 42, 'message' => 'Expired credentials', 'description' => 'The requested service needs credentials, and the ones provided were out-of-date.'], ['http_code' => 401]);
     }
 
     /**
