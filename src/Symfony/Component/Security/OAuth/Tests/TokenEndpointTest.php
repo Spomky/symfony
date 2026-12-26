@@ -36,6 +36,7 @@ use Symfony\Component\Security\OAuth\DeviceAuthorization;
 use Symfony\Component\Security\OAuth\Dpop\DpopProofFactory;
 use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException;
 use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
+use Symfony\Component\Security\OAuth\Exception\LogicException;
 use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
 use Symfony\Component\Security\OAuth\Grant\ClientCredentialsGrant;
 use Symfony\Component\Security\OAuth\Grant\DeviceCodeGrant;
@@ -650,7 +651,7 @@ class TokenEndpointTest extends TestCase
             ->willReturnArgument(2);
         $endpoint = new TokenEndpoint($this->createHttpClient(new JsonMockResponse(self::DEVICE_AUTHORIZATION), new JsonMockResponse(['request_uri' => 'urn:example:request', 'expires_in' => 60], ['http_code' => 201])), self::TOKEN_ENDPOINT, 'client-id', $clientAuthentication);
 
-        $endpoint->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT);
+        $endpoint->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT);
         $endpoint->request(['response_type' => 'code'], [], 'https://as.example.com/par');
 
         $this->assertSame([self::DEVICE_AUTHORIZATION_ENDPOINT, 'https://as.example.com/par'], array_column($this->requests, 'url'));
@@ -730,7 +731,7 @@ class TokenEndpointTest extends TestCase
             'message' => 'Enter the code.',
         ])), self::TOKEN_ENDPOINT, 'client-id', new ClientSecretBasic('client-secret'), null, self::CERTIFICATE, $clock);
 
-        $authorization = $endpoint->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT, ['read', 'write'], ['resource' => ['https://a.example.com/', 'urn:example:b'], 'audience' => 'https://api.example.com']);
+        $authorization = $endpoint->requestDeviceAuthorization(['read', 'write'], ['resource' => ['https://a.example.com/', 'urn:example:b'], 'audience' => 'https://api.example.com'], self::DEVICE_AUTHORIZATION_ENDPOINT);
 
         $this->assertCount(1, $this->requests);
         $this->assertSame('POST', $this->requests[0]['method']);
@@ -754,7 +755,7 @@ class TokenEndpointTest extends TestCase
 
     public function testADeviceAuthorizationRequestNeedsNoScope()
     {
-        $authorization = $this->createEndpoint(new JsonMockResponse(self::DEVICE_AUTHORIZATION))->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT);
+        $authorization = $this->createEndpoint(new JsonMockResponse(self::DEVICE_AUTHORIZATION))->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT);
 
         $this->assertSame('client_id=client-id', $this->requests[0]['options']['body']);
         $this->assertNull($authorization->getVerificationUriComplete());
@@ -766,7 +767,7 @@ class TokenEndpointTest extends TestCase
     {
         $endpoint = new TokenEndpoint($this->createHttpClient(new JsonMockResponse(self::DEVICE_AUTHORIZATION)), self::TOKEN_ENDPOINT, 'client-id', $clientAuthentication, null, self::CERTIFICATE);
 
-        $this->assertSame('device-code-1', $endpoint->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT, ['read'])->getDeviceCode());
+        $this->assertSame('device-code-1', $endpoint->requestDeviceAuthorization(['read'], [], self::DEVICE_AUTHORIZATION_ENDPOINT)->getDeviceCode());
 
         $body = self::parseForm($this->requests[0]['options']['body']);
         $this->assertSame(self::DEVICE_AUTHORIZATION_ENDPOINT, $this->requests[0]['url']);
@@ -778,7 +779,7 @@ class TokenEndpointTest extends TestCase
 
     public function testTheDeviceAuthorizationRequestCarriesNoProofOfTheKey()
     {
-        $this->createDpopEndpoint(new JsonMockResponse(self::DEVICE_AUTHORIZATION))->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT);
+        $this->createDpopEndpoint(new JsonMockResponse(self::DEVICE_AUTHORIZATION))->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT);
 
         $this->assertCount(1, $this->requests);
         $this->assertNull($this->sentHeader(0, 'DPoP'));
@@ -788,7 +789,7 @@ class TokenEndpointTest extends TestCase
     public function testRefusesToRequestADeviceAuthorizationFromAnEndpointThatIsNotHttps(string $url)
     {
         try {
-            $this->createEndpoint()->requestDeviceAuthorization($url);
+            $this->createEndpoint()->requestDeviceAuthorization([], [], $url);
             $this->fail('A device authorization endpoint over plain HTTP was accepted.');
         } catch (InvalidArgumentException $e) {
             $this->assertStringStartsWith(\sprintf('The OAuth endpoint "%s" must use HTTPS', $url), $e->getMessage());
@@ -797,10 +798,22 @@ class TokenEndpointTest extends TestCase
         $this->assertSame([], $this->requests);
     }
 
+    public function testADeviceAuthorizationRequestNeedsTheUrlOfTheEndpoint()
+    {
+        try {
+            $this->createEndpoint()->requestDeviceAuthorization(['read']);
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', LogicException::class));
+        } catch (LogicException $e) {
+            $this->assertSame('The URL of the device authorization endpoint must be given.', $e->getMessage());
+        }
+
+        $this->assertSame([], $this->requests);
+    }
+
     #[DataProvider('provideLoopbackUrls')]
     public function testTheDeviceAuthorizationEndpointAndTheVerificationUriCanUseHttpOnALoopbackHost(string $url)
     {
-        $authorization = $this->createEndpoint(new JsonMockResponse(['verification_uri' => $url, 'verification_uri_complete' => $url.'?user_code=WDJB-MJHT'] + self::DEVICE_AUTHORIZATION))->requestDeviceAuthorization($url);
+        $authorization = $this->createEndpoint(new JsonMockResponse(['verification_uri' => $url, 'verification_uri_complete' => $url.'?user_code=WDJB-MJHT'] + self::DEVICE_AUTHORIZATION))->requestDeviceAuthorization([], [], $url);
 
         $this->assertSame($url, $this->requests[0]['url']);
         $this->assertSame([$url, $url.'?user_code=WDJB-MJHT'], [$authorization->getVerificationUri(), $authorization->getVerificationUriComplete()]);
@@ -810,7 +823,7 @@ class TokenEndpointTest extends TestCase
     public function testADeviceAuthorizationRequestRefusesAParameterSetElsewhere(string $name)
     {
         try {
-            $this->createEndpoint()->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT, [], [$name => 'value']);
+            $this->createEndpoint()->requestDeviceAuthorization([], [$name => 'value'], self::DEVICE_AUTHORIZATION_ENDPOINT);
             $this->fail(\sprintf('Expected a "%s" to be thrown.', InvalidArgumentException::class));
         } catch (InvalidArgumentException $e) {
             $this->assertSame(\sprintf('The "%s" parameter of an OAuth2 token request is set by the grant, the token endpoint or the client authentication.', $name), $e->getMessage());
@@ -831,14 +844,14 @@ class TokenEndpointTest extends TestCase
         $this->expectException(InvalidArgumentException::class);
         $this->expectExceptionMessage('The OAuth2 scope "read write" is invalid');
 
-        $this->createEndpoint()->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT, ['read write']);
+        $this->createEndpoint()->requestDeviceAuthorization(['read write'], [], self::DEVICE_AUTHORIZATION_ENDPOINT);
     }
 
     public function testTheVerificationUrlOfGoogleStandsForAMissingVerificationUri()
     {
         $response = ['verification_url' => 'https://www.google.com/device'] + array_diff_key(self::DEVICE_AUTHORIZATION, ['verification_uri' => true]);
 
-        $authorization = $this->createEndpoint(new JsonMockResponse($response))->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT);
+        $authorization = $this->createEndpoint(new JsonMockResponse($response))->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT);
 
         $this->assertSame('https://www.google.com/device', $authorization->getVerificationUri());
         $this->assertSame([], $authorization->getExtraParameters());
@@ -846,19 +859,19 @@ class TokenEndpointTest extends TestCase
 
     public function testTheVerificationUriWinsOverTheVerificationUrl()
     {
-        $authorization = $this->createEndpoint(new JsonMockResponse(['verification_url' => 'https://elsewhere.example.com/device'] + self::DEVICE_AUTHORIZATION))->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT);
+        $authorization = $this->createEndpoint(new JsonMockResponse(['verification_url' => 'https://elsewhere.example.com/device'] + self::DEVICE_AUTHORIZATION))->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT);
 
         $this->assertSame('https://as.example.com/device', $authorization->getVerificationUri());
     }
 
     public function testTheClientWaitsFiveSecondsBetweenTwoPollsWhenTheResponseNamesNoInterval()
     {
-        $this->assertSame(5, $this->createEndpoint(new JsonMockResponse(self::DEVICE_AUTHORIZATION))->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT)->getInterval());
+        $this->assertSame(5, $this->createEndpoint(new JsonMockResponse(self::DEVICE_AUTHORIZATION))->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT)->getInterval());
     }
 
     public function testAnIntervalCanBeAStringOfDigits()
     {
-        $this->assertSame(7, $this->createEndpoint(new JsonMockResponse(['interval' => '7'] + self::DEVICE_AUTHORIZATION))->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT)->getInterval());
+        $this->assertSame(7, $this->createEndpoint(new JsonMockResponse(['interval' => '7'] + self::DEVICE_AUTHORIZATION))->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT)->getInterval());
     }
 
     #[DataProvider('provideDeviceAuthorizationLifetimes')]
@@ -872,7 +885,7 @@ class TokenEndpointTest extends TestCase
         });
         $endpoint = new TokenEndpoint($httpClient, self::TOKEN_ENDPOINT, 'client-id', new ClientSecretPost('client-secret'), null, [], $clock);
 
-        $this->assertEquals(new \DateTimeImmutable($expiresAt), $endpoint->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT)->getExpiresAt());
+        $this->assertEquals(new \DateTimeImmutable($expiresAt), $endpoint->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT)->getExpiresAt());
     }
 
     public static function provideDeviceAuthorizationLifetimes(): iterable
@@ -886,7 +899,7 @@ class TokenEndpointTest extends TestCase
     public function testADeviceAuthorizationResponseHoldingNoUsableCodeIsRefused(MockResponse $response, string $message)
     {
         try {
-            $this->createEndpoint($response)->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT);
+            $this->createEndpoint($response)->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT);
             $this->fail(\sprintf('Expected a "%s" to be thrown.', InvalidTokenResponseException::class));
         } catch (InvalidTokenResponseException $e) {
             $this->assertSame(\sprintf($message, self::DEVICE_AUTHORIZATION_ENDPOINT), $e->getMessage());
@@ -939,7 +952,7 @@ class TokenEndpointTest extends TestCase
         $endpoint = $this->createEndpoint(new JsonMockResponse(['error' => $error, 'error_description' => 'Something went wrong.'], ['http_code' => $statusCode]));
 
         try {
-            $endpoint->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT);
+            $endpoint->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT);
             $this->fail(\sprintf('Expected a "%s" to be thrown.', TokenRequestException::class));
         } catch (TokenRequestException $e) {
             $this->assertSame($error, $e->getError());
@@ -961,7 +974,7 @@ class TokenEndpointTest extends TestCase
     public function testAnErrorOfTheDeviceAuthorizationEndpointNeedsNoDescription()
     {
         try {
-            $this->createEndpoint(new JsonMockResponse(['error' => 'invalid_client'], ['http_code' => 401]))->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT);
+            $this->createEndpoint(new JsonMockResponse(['error' => 'invalid_client'], ['http_code' => 401]))->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT);
             $this->fail(\sprintf('Expected a "%s" to be thrown.', TokenRequestException::class));
         } catch (TokenRequestException $e) {
             $this->assertNull($e->getErrorDescription());
@@ -973,7 +986,7 @@ class TokenEndpointTest extends TestCase
     public function testADeviceAuthorizationFailureNamingNoErrorIsReportedWithoutCode(MockResponse $response)
     {
         try {
-            $this->createEndpoint($response)->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT);
+            $this->createEndpoint($response)->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT);
             $this->fail(\sprintf('Expected a "%s" to be thrown.', TokenRequestException::class));
         } catch (TokenRequestException $e) {
             $this->assertNull($e->getError());
@@ -995,7 +1008,7 @@ class TokenEndpointTest extends TestCase
     public function testADeviceAuthorizationEndpointThatCannotBeReachedIsReportedWithoutCode()
     {
         try {
-            $this->createEndpoint(new MockResponse('', ['error' => 'Could not resolve host']))->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT);
+            $this->createEndpoint(new MockResponse('', ['error' => 'Could not resolve host']))->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT);
             $this->fail(\sprintf('Expected a "%s" to be thrown.', TokenRequestException::class));
         } catch (TokenRequestException $e) {
             $this->assertNull($e->getError());
@@ -1015,7 +1028,7 @@ class TokenEndpointTest extends TestCase
             new JsonMockResponse(['access_token' => 'access-123', 'token_type' => 'DPoP', 'expires_in' => 3600, 'scope' => 'read offline_access', 'refresh_token' => 'refresh-456']),
         ), self::TOKEN_ENDPOINT, 'client-id', new NoClientAuthentication(), new DpopTokenType(new DpopProofFactory(new JWK(self::JWK), 'ES256')));
 
-        [$token, $waits] = self::poll($endpoint, $endpoint->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT, ['read', 'offline_access']));
+        [$token, $waits] = self::poll($endpoint, $endpoint->requestDeviceAuthorization(['read', 'offline_access'], [], self::DEVICE_AUTHORIZATION_ENDPOINT));
 
         $this->assertSame([['authorization_pending', 400, 5], ['slow_down', 400, 10], ['authorization_pending', 400, 10]], $waits);
         $this->assertSame('access-123', $token->getToken());
@@ -1079,7 +1092,7 @@ class TokenEndpointTest extends TestCase
             ]),
         ), 'https://oauth2.googleapis.com/token', 'client-id.apps.googleusercontent.com', new ClientSecretPost('client-secret'), null, [], $clock);
 
-        $authorization = $endpoint->requestDeviceAuthorization('https://oauth2.googleapis.com/device/code', ['email', 'profile']);
+        $authorization = $endpoint->requestDeviceAuthorization(['email', 'profile'], [], 'https://oauth2.googleapis.com/device/code');
 
         $this->assertSame('https://oauth2.googleapis.com/device/code', $this->requests[0]['url']);
         $this->assertSame(['client_id' => 'client-id.apps.googleusercontent.com', 'scope' => 'email profile', 'client_secret' => 'client-secret'], self::parseForm($this->requests[0]['options']['body']));
@@ -1130,7 +1143,7 @@ class TokenEndpointTest extends TestCase
             ]),
         ), 'https://login.microsoftonline.com/organizations/oauth2/v2.0/token', '00001111-aaaa-2222-bbbb-3333cccc4444', new NoClientAuthentication());
 
-        $authorization = $endpoint->requestDeviceAuthorization('https://login.microsoftonline.com/organizations/oauth2/v2.0/devicecode', ['user.read', 'openid', 'profile']);
+        $authorization = $endpoint->requestDeviceAuthorization(['user.read', 'openid', 'profile'], [], 'https://login.microsoftonline.com/organizations/oauth2/v2.0/devicecode');
 
         $this->assertSame('https://login.microsoftonline.com/organizations/oauth2/v2.0/devicecode', $this->requests[0]['url']);
         $this->assertSame('client_id=00001111-aaaa-2222-bbbb-3333cccc4444&scope=user.read+openid+profile', $this->requests[0]['options']['body']);

@@ -17,6 +17,7 @@ use Symfony\Component\Security\OAuth\AccessTokenType\BearerTokenType;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientAuthenticationInterface;
 use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException;
 use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
+use Symfony\Component\Security\OAuth\Exception\LogicException;
 use Symfony\Component\Security\OAuth\Exception\TokenRequestException;
 use Symfony\Component\Security\OAuth\Grant\GrantInterface;
 use Symfony\Component\Security\OAuth\Grant\GrantParameters;
@@ -173,16 +174,21 @@ final class TokenEndpoint
      * The "verification_url" Google answers stands for a missing "verification_uri", and the verification URIs must be HTTPS or on a loopback host, the user signing in there.
      * The expiration is counted from before the request, and an error is reported as the token endpoint reports one (RFC 8628, Section 3.2).
      *
-     * @param string                             $url        The URL of the device authorization endpoint
      * @param list<string>                       $scopes     The scopes of the access token, RFC 6749, Section 3.3
      * @param array<string, string|list<string>> $parameters Other parameters of the request, e.g. the "resource" of RFC 8707; a list is sent as a repeated parameter
+     * @param ?string                            $url        The URL of the device authorization endpoint
      *
+     * @throws LogicException                When no URL is given
      * @throws InvalidArgumentException      When the URL is neither HTTPS nor on a loopback host, or a scope or a parameter is invalid
      * @throws TokenRequestException         When the server issued no device code
      * @throws InvalidTokenResponseException When the response holds no device code the client can use
      */
-    public function requestDeviceAuthorization(string $url, array $scopes = [], array $parameters = []): DeviceAuthorization
+    public function requestDeviceAuthorization(array $scopes = [], array $parameters = [], ?string $url = null): DeviceAuthorization
     {
+        if (null === $url) {
+            throw new LogicException('The URL of the device authorization endpoint must be given.');
+        }
+
         self::checkUrl($url);
         GrantParameters::checkScopes($scopes);
         GrantParameters::checkParameters($parameters, ['scope']);
