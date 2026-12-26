@@ -35,6 +35,7 @@ use Symfony\Component\Lock\Store\InMemoryStore;
 use Symfony\Component\Security\OAuth\AccessToken;
 use Symfony\Component\Security\OAuth\AccessTokenType\BoundTokenTypeInterface;
 use Symfony\Component\Security\OAuth\AccessTokenType\DpopTokenType;
+use Symfony\Component\Security\OAuth\AuthorizationServerMetadata;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientAuthenticationInterface;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientSecretPost;
 use Symfony\Component\Security\OAuth\Dpop\DpopProofFactory;
@@ -59,6 +60,8 @@ use Symfony\Contracts\HttpClient\ResponseInterface;
 class TokenProviderTest extends TestCase
 {
     private const TOKEN_ENDPOINT = 'https://as.example.com/token';
+
+    private const ISSUER = 'https://as.example.com';
 
     private const JWK = [
         'kty' => 'EC',
@@ -1283,6 +1286,116 @@ class TokenProviderTest extends TestCase
         yield 'negative' => [-300];
     }
 
+    /**
+     * The key names the issuer and the metadata URL, so that neither keeping nor forgetting a token reads the metadata.
+     */
+    #[DataProvider('provideGrantsOnMetadata')]
+    public function testUsesAndForgetsTheKeptTokenWhileTheMetadataCannotBeRead(\Closure $grant)
+    {
+        $pool = $this->createPool();
+        $first = new TokenProvider($this->createMetadataEndpoint($pool, self::ISSUER, self::metadataResponse(), self::tokenResponse('access-1')), $grant(), $pool, null, 60, $this->clock);
+        $token = $first->getAccessToken();
+        $this->assertSame('access-1', $token->getToken());
+        $this->assertSame(2, $this->requests);
+
+        $pool->deleteItem(array_key_first(self::getEntries($pool, 'oauth_metadata.')));
+        $second = new TokenProvider($this->createMetadataEndpoint($pool, self::ISSUER, new MockResponse('', ['http_code' => 503])), $grant(), $pool, null, 60, $this->clock);
+
+        $this->assertEquals($token, $second->getAccessToken());
+        $second->invalidate($token);
+
+        $this->assertSame([], self::getKeptTokens($pool));
+        $this->assertSame(2, $this->requests);
+    }
+
+    public static function provideGrantsOnMetadata(): iterable
+    {
+        yield 'client_credentials' => [static fn (): GrantInterface => new ClientCredentialsGrant(['read'])];
+        yield 'jwt-bearer naming the token endpoint' => [static fn (): GrantInterface => self::createJwtBearerGrant('user@example.com')];
+    }
+
+    public function testAJwtBearerGrantOnMetadataNamesTheTokenEndpointItReads()
+    {
+        $pool = $this->createPool();
+        $provider = new TokenProvider($this->createMetadataEndpoint($pool, self::ISSUER, self::metadataResponse(), self::tokenResponse('access-1')), self::createJwtBearerGrant('user@example.com'), $pool, null, 60, $this->clock);
+
+        $provider->getAccessToken();
+
+        $payload = json_decode(base64_decode(strtr(explode('.', $this->bodies[1]['assertion'])[1], '-_', '+/')), true, 512, \JSON_THROW_ON_ERROR);
+        $this->assertSame('https://as.example.com/oauth2/token', $payload['aud']);
+    }
+
+    public function testProvidersOnTheMetadataOfOneIssuerShareATokenWhateverTheTokenEndpointItAnnounces()
+    {
+        $pool = $this->createPool();
+        $first = new TokenProvider($this->createMetadataEndpoint($pool, self::ISSUER, self::metadataResponse(), self::tokenResponse('access-1')), new ClientCredentialsGrant(), $pool, null, 60, $this->clock);
+        $this->assertSame('access-1', $first->getAccessToken()->getToken());
+
+        $key = array_key_first(self::getEntries($pool, 'oauth_metadata.'));
+        $pool->save($pool->getItem($key)->set(json_encode(['issuer' => self::ISSUER, 'token_endpoint' => 'https://as.example.com/oauth2/v2/token'])));
+        $second = new TokenProvider($this->createMetadataEndpoint($pool, self::ISSUER), new ClientCredentialsGrant(), $pool, null, 60, $this->clock);
+
+        $this->assertSame('access-1', $second->getAccessToken()->getToken());
+        $this->assertSame(2, $this->requests);
+    }
+
+    #[DataProvider('provideEndpointsThatMustNotShareATokenWithAMetadataEndpoint')]
+    public function testAMetadataEndpointDoesNotShareATokenWithAnotherEndpoint(\Closure $other)
+    {
+        $pool = $this->createPool();
+        $first = new TokenProvider($this->createMetadataEndpoint($pool, self::ISSUER, self::metadataResponse(), self::tokenResponse('access-1')), new ClientCredentialsGrant(), $pool, null, 60, $this->clock);
+        $second = new TokenProvider($other($this, $pool), new ClientCredentialsGrant(), $pool, null, 60, $this->clock);
+
+        $this->assertSame('access-1', $first->getAccessToken()->getToken());
+        $this->assertSame('access-2', $second->getAccessToken()->getToken());
+        $this->assertCount(2, self::getKeptTokens($pool));
+    }
+
+    public static function provideEndpointsThatMustNotShareATokenWithAMetadataEndpoint(): iterable
+    {
+        yield 'the token endpoint it announces, given as a URL' => [static fn (self $test): TokenEndpoint => new TokenEndpoint($test->createHttpClient(self::tokenResponse('access-2')), 'https://as.example.com/oauth2/token', 'client-id', new ClientSecretPost('client-secret'), null, [], $test->clock)];
+        yield 'the metadata of another issuer' => [static fn (self $test, ArrayAdapter $pool): TokenEndpoint => $test->createMetadataEndpoint($pool, 'https://as.example.com/tenant', self::metadataResponse('https://as.example.com/tenant'), self::tokenResponse('access-2'))];
+        yield 'the metadata of the same issuer with a terminating slash' => [static fn (self $test, ArrayAdapter $pool): TokenEndpoint => $test->createMetadataEndpoint($pool, self::ISSUER.'/', self::metadataResponse(self::ISSUER.'/'), self::tokenResponse('access-2'))];
+        yield 'the metadata under another suffix' => [static function (self $test, ArrayAdapter $pool): TokenEndpoint {
+            $httpClient = $test->createHttpClient(self::metadataResponse(), self::tokenResponse('access-2'));
+
+            return new TokenEndpoint($httpClient, new AuthorizationServerMetadata($httpClient, $pool, self::ISSUER, 'openid-configuration'), 'client-id', new ClientSecretPost('client-secret'), null, [], $test->clock);
+        }];
+    }
+
+    /**
+     * TokenEndpoint reports metadata it cannot read as a failed token request, which the refresh window answers with the kept token.
+     */
+    public function testMetadataThatCannotBeReadInTheRefreshWindowReturnTheKeptTokenAndBackOff()
+    {
+        $pool = $this->createPool();
+        $provider = new TokenProvider($this->createMetadataEndpoint($pool, self::ISSUER, self::metadataResponse(), self::tokenResponse('access-1'), new MockResponse('', ['http_code' => 503])), new ClientCredentialsGrant(), $pool, new LockFactory(new InMemoryStore()), 60, $this->clock);
+        $provider->getAccessToken();
+        $kept = self::getKeptToken($pool);
+
+        $this->clock->sleep(2832);
+        $pool->deleteItem(array_key_first(self::getEntries($pool, 'oauth_metadata.')));
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(3, $this->requests);
+        $this->assertEquals($kept, self::getKeptToken($pool));
+        $this->assertSame([self::timestamp('10:47:12'), self::timestamp('10:59:00'), self::timestamp('10:53:06')], self::getBackoff($pool));
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(3, $this->requests);
+    }
+
+    public function testMetadataThatCannotBeReadFailTheRequestWhenNoTokenIsKept()
+    {
+        $pool = $this->createPool();
+        $provider = new TokenProvider($this->createMetadataEndpoint($pool, self::ISSUER, new MockResponse('', ['http_code' => 503])), new ClientCredentialsGrant(), $pool, new LockFactory(new InMemoryStore()), 60, $this->clock);
+
+        $this->expectException(TokenRequestException::class);
+        $this->expectExceptionMessage('The token request could not be sent: "The authorization server metadata at "https://as.example.com/.well-known/oauth-authorization-server" answered with the HTTP status code 503 instead of 200.".');
+
+        $provider->getAccessToken();
+    }
+
     public function testRefusesANegativeMargin()
     {
         $this->expectException(InvalidArgumentException::class);
@@ -1318,11 +1431,21 @@ class TokenProviderTest extends TestCase
         return new TokenEndpoint($this->createHttpClient(...$responses), self::TOKEN_ENDPOINT, 'client-id', new ClientSecretPost('client-secret'), null, [], $this->clock);
     }
 
+    /**
+     * Builds a token endpoint on the metadata of an issuer, which the first response answers when the pool holds none.
+     */
+    private function createMetadataEndpoint(CacheItemPoolInterface $pool, string $issuer, MockResponse ...$responses): TokenEndpoint
+    {
+        $httpClient = $this->createHttpClient(...$responses);
+
+        return new TokenEndpoint($httpClient, new AuthorizationServerMetadata($httpClient, $pool, $issuer), 'client-id', new ClientSecretPost('client-secret'), null, [], $this->clock);
+    }
+
     private function createHttpClient(MockResponse ...$responses): MockHttpClient
     {
         return new MockHttpClient(function (string $method, string $url, array $options) use (&$responses): MockResponse {
             ++$this->requests;
-            parse_str($options['body'], $body);
+            parse_str($options['body'] ?? '', $body);
             $this->bodies[] = $body;
 
             return array_shift($responses) ?? throw new \LogicException('The provider made more requests than the test answers.');
@@ -1429,6 +1552,11 @@ class TokenProviderTest extends TestCase
     private static function tokenResponse(string $accessToken, ?int $expiresIn = 3600, ?string $refreshToken = null): JsonMockResponse
     {
         return new JsonMockResponse(['access_token' => $accessToken, 'token_type' => 'Bearer'] + (null === $expiresIn ? [] : ['expires_in' => $expiresIn]) + (null === $refreshToken ? [] : ['refresh_token' => $refreshToken]));
+    }
+
+    private static function metadataResponse(string $issuer = self::ISSUER): JsonMockResponse
+    {
+        return new JsonMockResponse(['issuer' => $issuer, 'token_endpoint' => 'https://as.example.com/oauth2/token']);
     }
 
     private static function fullTokenResponse(): JsonMockResponse

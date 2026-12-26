@@ -18,3 +18,4 @@ CHANGELOG
  * Add `TokenExchangeGrant`, for the token exchange grant of RFC 8693, which reads its subject token and its actor token from a `TokenSourceInterface` for each request
  * Accept the issuer identifier as a string in `PrivateKeyJwt` and `ClientSecretJwt`
  * Deprecate not passing an issuer to `PrivateKeyJwt` and `ClientSecretJwt`, whose assertion then names the token endpoint, which RFC 10070 forbids
+ * Add `AuthorizationServerMetadata`, which `TokenEndpoint` and a `security_oauth` client without `token_endpoint` read their endpoints from (RFC 8414)

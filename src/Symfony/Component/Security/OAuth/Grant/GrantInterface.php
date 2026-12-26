@@ -47,7 +47,7 @@ interface GrantInterface
      * Two grants that return the same ones obtain interchangeable tokens, which is what a cached token is found by.
      * A parameter built anew for each request is replaced by what it says that does not change, such as an assertion by its claims other than "jti", "iat" and "exp".
      *
-     * @param string $tokenEndpoint The URL of the token endpoint
+     * @param string $tokenEndpoint The URL of the token endpoint, or the URL of the metadata it is read from (RFC 8414), which reading no document gives
      *
      * @return array<string, mixed>
      */

@@ -14,6 +14,7 @@ namespace Symfony\Component\Security\OAuth\Tests\Exception;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\HttpClient\Response\MockResponse;
+use Symfony\Component\Security\OAuth\Exception\AuthorizationServerMetadataException;
 use Symfony\Component\Security\OAuth\Exception\ExceptionInterface;
 use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException;
 use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
@@ -38,6 +39,7 @@ class ExceptionTest extends TestCase
         yield [LogicException::class, \LogicException::class];
         yield [InvalidTokenResponseException::class, \RuntimeException::class];
         yield [TokenRequestException::class, \RuntimeException::class];
+        yield [AuthorizationServerMetadataException::class, \RuntimeException::class];
     }
 
     public function testATokenRequestExceptionCarriesTheErrorOfTheServer()

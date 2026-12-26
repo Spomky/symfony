@@ -41,6 +41,7 @@ use Symfony\Component\Security\OAuth\AccessTokenType\AccessTokenTypeFactoryInter
 use Symfony\Component\Security\OAuth\AccessTokenType\AccessTokenTypeInterface;
 use Symfony\Component\Security\OAuth\AccessTokenType\BearerTokenType;
 use Symfony\Component\Security\OAuth\AccessTokenType\DpopTokenType;
+use Symfony\Component\Security\OAuth\AuthorizationServerMetadata;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientAuthenticationFactory;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientAuthenticationFactoryInterface;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientAuthenticationInterface;
@@ -77,6 +78,10 @@ class SecurityOAuthBundleTest extends TestCase
     private const TOKEN_ENDPOINT = 'https://auth.example.com/oauth2/token';
 
     private const ISSUER = 'https://auth.example.com';
+
+    private const METADATA_URL = 'https://auth.example.com/.well-known/oauth-authorization-server';
+
+    private const ANNOUNCED_TOKEN_ENDPOINT = 'https://auth.example.com/oauth2/v2/token';
 
     private const ENV_PLACEHOLDER = 'env_cac5551729145e16_TOKEN_ENDPOINT_8c8cc2e8d9f2ef8ded4be057914a1551';
 
@@ -362,6 +367,24 @@ class SecurityOAuthBundleTest extends TestCase
         yield 'a method of your own' => [['acme' => ['region' => 'eu']]];
     }
 
+    public function testTakesAnIssuerInPlaceOfTheTokenEndpoint()
+    {
+        $config = self::process(['clients' => ['app' => ['issuer' => self::ISSUER, 'client_id' => 'client', 'client_authentication' => 'none']]]);
+
+        $this->assertNull($config['clients']['app']['token_endpoint']);
+        $this->assertSame(self::ISSUER, $config['clients']['app']['issuer']);
+    }
+
+    /**
+     * Before Symfony 8.3, a string node turns null into an empty string, which the registration refuses.
+     */
+    public function testLeavesANullTokenEndpointOut()
+    {
+        $config = self::process(['clients' => ['app' => self::client(['token_endpoint' => null, 'issuer' => self::ISSUER])]]);
+
+        $this->assertNull($config['clients']['app']['token_endpoint']);
+    }
+
     #[DataProvider('provideLocks')]
     public function testProcessesTheLock(?string $lock, ?string $expected)
     {
@@ -400,7 +423,8 @@ class SecurityOAuthBundleTest extends TestCase
     {
         $grant = ['client_credentials' => []];
 
-        yield 'no token endpoint' => [['clients' => ['app' => ['client_id' => 'client', 'client_authentication' => 'none']]], 'The child config "token_endpoint" under "security_oauth.clients.app" must be configured'];
+        yield 'neither a token endpoint nor an issuer' => [['clients' => ['app' => ['client_id' => 'client', 'client_authentication' => 'none']]], 'Invalid configuration for path "security_oauth.clients.app": An OAuth client needs a "token_endpoint", or an "issuer" whose metadata announces it (RFC 8414).'];
+        yield 'a null token endpoint and no issuer' => [['clients' => ['app' => self::client(['token_endpoint' => null, 'client_authentication' => 'none'])]], 'An OAuth client needs a "token_endpoint", or an "issuer" whose metadata announces it (RFC 8414).'];
         yield 'no client id' => [['clients' => ['app' => ['token_endpoint' => self::TOKEN_ENDPOINT, 'client_authentication' => 'none']]], 'The child config "client_id" under "security_oauth.clients.app" must be configured'];
         yield 'no client authentication' => [['clients' => ['app' => ['token_endpoint' => self::TOKEN_ENDPOINT, 'client_id' => 'client']]], 'The child config "client_authentication" under "security_oauth.clients.app" must be configured'];
         yield 'two client authentication methods' => [['clients' => ['app' => self::client(['client_authentication' => ['client_secret_basic' => 'secret', 'client_secret_post' => 'secret']])]], 'Invalid configuration for path "security_oauth.clients.app.client_authentication": Exactly one type must be set, got "client_secret_basic", "client_secret_post".'];
@@ -448,7 +472,7 @@ class SecurityOAuthBundleTest extends TestCase
         yield 'self_signed_tls_client_auth without certificate' => [['clients' => ['app' => self::client(['client_authentication' => 'self_signed_tls_client_auth'])]], 'The OAuth "tls_client_auth" and "self_signed_tls_client_auth" methods require the "client_certificate" option.'];
         yield 'a token endpoint over HTTP' => [['clients' => ['app' => self::client(['token_endpoint' => 'http://auth.example.com/token'])]], 'The OAuth "token_endpoint" must use HTTPS, got "http:\/\/auth.example.com\/token". The client authentication and the tokens are only confidential over TLS.'];
         yield 'a token endpoint over another scheme' => [['clients' => ['app' => self::client(['token_endpoint' => 'ftp://auth.example.com/token'])]], 'The OAuth "token_endpoint" must use HTTPS'];
-        yield 'a token endpoint of another type' => [['clients' => ['app' => self::client(['token_endpoint' => 42])]], 'Invalid type for path "security_oauth.clients.app.token_endpoint". Expected "string", but got "int".'];
+        yield 'a token endpoint of another type' => [['clients' => ['app' => self::client(['token_endpoint' => 42])]], 'Invalid type for path "security_oauth.clients.app.token_endpoint". Expected "string"'];
         yield 'no base URI' => [['clients' => ['app' => self::client()], 'http_clients' => ['api.client' => ['client' => 'app', 'grant' => $grant]]], 'The child config "base_uri" under "security_oauth.http_clients.api.client" must be configured'];
         yield 'a base URI over HTTP' => [['clients' => ['app' => self::client()], 'http_clients' => ['api.client' => ['base_uri' => 'http://api.example.com/', 'client' => 'app', 'grant' => $grant]]], 'Invalid configuration for path "security_oauth.http_clients.api.client.base_uri": The "base_uri" of an OAuth HTTP client must be an HTTPS URL without user information, query nor fragment'];
         yield 'a base URI with user information' => [['clients' => ['app' => self::client()], 'http_clients' => ['api.client' => ['base_uri' => 'https://user:pass@api.example.com/', 'client' => 'app', 'grant' => $grant]]], 'The "base_uri" of an OAuth HTTP client must be an HTTPS URL without user information, query nor fragment'];
@@ -650,6 +674,128 @@ class SecurityOAuthBundleTest extends TestCase
 
         $this->assertFalse($container->hasDefinition('cache.oauth'));
         $this->assertSame($container->get('cache.redis'), self::read($container->get('security_oauth.token_provider.api.client'), 'pool'));
+    }
+
+    public function testRegistersTheMetadataOfTheIssuerOfAClientWithoutTokenEndpoint()
+    {
+        $container = self::load(['clients' => ['app' => self::client(['token_endpoint' => null, 'issuer' => self::ISSUER, 'http_client' => 'app.http_client'])]]);
+
+        $metadata = $container->getDefinition('security_oauth.client.app')->getArgument(1);
+        $this->assertInstanceOf(Definition::class, $metadata);
+        $this->assertSame(AuthorizationServerMetadata::class, $metadata->getClass());
+        $this->assertEquals([new Reference('app.http_client'), new Reference('cache.oauth'), self::ISSUER], $metadata->getArguments());
+    }
+
+    public function testReadsTheTokenEndpointFromTheMetadataOfTheIssuer()
+    {
+        $container = self::compile([
+            'clients' => ['app' => self::client(['token_endpoint' => null, 'issuer' => self::ISSUER, 'http_client' => 'test.auth_http_client'])],
+            'http_clients' => ['api.client' => ['base_uri' => 'https://api.example.com/', 'client' => 'app', 'grant' => ['client_credentials' => []], 'http_client' => 'test.api_http_client']],
+        ], static function (ContainerBuilder $container): void {
+            $container->register('test.auth_http_client', HttpClientInterface::class)->setSynthetic(true);
+            $container->register('test.api_http_client', HttpClientInterface::class)->setSynthetic(true);
+        });
+
+        $requests = [];
+        $container->set('test.auth_http_client', self::createAuthorizationServer($requests));
+        $container->set('test.api_http_client', new MockHttpClient(new MockResponse('ok')));
+
+        $this->assertSame('ok', $container->get('api.client')->request('GET', 'items')->getContent());
+        $this->assertSame([['GET', self::METADATA_URL], ['POST', self::ANNOUNCED_TOKEN_ENDPOINT]], array_map(static fn (array $request): array => [$request[0], $request[1]], $requests));
+        $this->assertInstanceOf(ArrayAdapter::class, $container->get('cache.oauth'));
+        $this->assertNotSame([], array_filter($container->get('cache.oauth')->getValues()));
+    }
+
+    /**
+     * The configuration is authoritative: a token endpoint is used as given, whatever the metadata of the issuer announces.
+     */
+    public function testReadsNoMetadataWhenTheTokenEndpointIsGiven()
+    {
+        $container = self::compile([
+            'clients' => ['app' => self::client(['issuer' => self::ISSUER, 'http_client' => 'test.auth_http_client'])],
+            'http_clients' => ['api.client' => ['base_uri' => 'https://api.example.com/', 'client' => 'app', 'grant' => ['client_credentials' => []], 'http_client' => 'test.api_http_client', 'pool' => 'cache.app']],
+        ], static function (ContainerBuilder $container): void {
+            $container->register('test.auth_http_client', HttpClientInterface::class)->setSynthetic(true);
+            $container->register('test.api_http_client', HttpClientInterface::class)->setSynthetic(true);
+        });
+
+        $requests = [];
+        $container->set('test.auth_http_client', self::createAuthorizationServer($requests));
+        $container->set('test.api_http_client', new MockHttpClient(new MockResponse('ok')));
+
+        $this->assertSame('ok', $container->get('api.client')->request('GET', 'items')->getContent());
+        $this->assertSame([['POST', self::TOKEN_ENDPOINT]], array_map(static fn (array $request): array => [$request[0], $request[1]], $requests));
+        $this->assertSame(self::TOKEN_ENDPOINT, $container->getDefinition('security_oauth.client.app')->getArgument(1));
+        $this->assertNull($container->get('security_oauth.client.app')->getMetadata());
+        $this->assertFalse($container->has('cache.oauth'));
+    }
+
+    public function testReadsTheMetadataOfAnEnvVarIssuerAtRuntime()
+    {
+        $dumped = self::dump(self::compile(['clients' => ['app' => self::client(['token_endpoint' => null, 'issuer' => '%env(OAUTH_ISSUER)%', 'http_client' => 'test.auth_http_client'])]], static function (ContainerBuilder $container): void {
+            $container->register('test.auth_http_client', HttpClientInterface::class)->setSynthetic(true);
+        }));
+        $requests = [];
+        $dumped->set('test.auth_http_client', self::createAuthorizationServer($requests, 'https://tenant.example.com/realms/acme'));
+        $_ENV['OAUTH_ISSUER'] = 'https://tenant.example.com/realms/acme';
+
+        try {
+            $token = $dumped->get('security_oauth.client.app')->requestToken(new ClientCredentialsGrant());
+        } finally {
+            unset($_ENV['OAUTH_ISSUER']);
+        }
+
+        $this->assertSame('token-a', $token->getToken());
+        $this->assertSame([['GET', 'https://tenant.example.com/.well-known/oauth-authorization-server/realms/acme'], ['POST', self::ANNOUNCED_TOKEN_ENDPOINT]], array_map(static fn (array $request): array => [$request[0], $request[1]], $requests));
+    }
+
+    public function testRefusesAnEnvVarIssuerOfTheMetadataThatIsNotAnIssuerIdentifierAtRuntime()
+    {
+        $dumped = self::dump(self::compile(['clients' => ['app' => self::client(['token_endpoint' => null, 'issuer' => '%env(OAUTH_ISSUER)%', 'http_client' => 'test.auth_http_client'])]], static function (ContainerBuilder $container): void {
+            $container->register('test.auth_http_client', HttpClientInterface::class)->setSynthetic(true);
+        }));
+        $dumped->set('test.auth_http_client', new MockHttpClient());
+        $_ENV['OAUTH_ISSUER'] = 'https://auth.example.com/?tenant=acme';
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('The OAuth issuer "https://auth.example.com/?tenant=acme" is not an issuer identifier, an HTTPS URL without query nor fragment (RFC 8414, Section 2).');
+
+        try {
+            $dumped->get('security_oauth.client.app');
+        } finally {
+            unset($_ENV['OAUTH_ISSUER']);
+        }
+    }
+
+    /**
+     * A grant without "audience" names the token endpoint, the one read from the metadata, while the token is kept under the issuer and the metadata URL.
+     */
+    #[RequiresPhpExtension('openssl')]
+    public function testAJwtBearerGrantWithoutTokenEndpointNamesTheTokenEndpointOfTheMetadata()
+    {
+        $container = self::compile([
+            'clients' => ['google' => self::client(['token_endpoint' => null, 'issuer' => self::ISSUER, 'client_authentication' => 'none', 'http_client' => 'test.auth_http_client'])],
+            'http_clients' => ['gmail.client' => [
+                'base_uri' => 'https://gmail.googleapis.com/',
+                'client' => 'google',
+                'grant' => ['jwt_bearer' => ['key' => json_encode(self::JWK), 'algorithm' => 'ES256', 'issuer' => 'sa@project.iam.gserviceaccount.com']],
+                'http_client' => 'test.api_http_client',
+            ]],
+        ], static function (ContainerBuilder $container): void {
+            $container->register('test.auth_http_client', HttpClientInterface::class)->setSynthetic(true);
+            $container->register('test.api_http_client', HttpClientInterface::class)->setSynthetic(true);
+        });
+
+        $requests = [];
+        $container->set('test.auth_http_client', self::createAuthorizationServer($requests));
+        $container->set('test.api_http_client', new MockHttpClient(new MockResponse('ok')));
+
+        $this->assertSame('ok', $container->get('gmail.client')->request('GET', 'gmail/v1/users/me/messages')->getContent());
+        $this->assertSame(['GET', 'POST'], array_column($requests, 0));
+        parse_str($requests[1][2], $body);
+        $this->assertSame(self::ANNOUNCED_TOKEN_ENDPOINT, $requests[1][1]);
+        $this->assertSame(JwtBearerGrant::GRANT_TYPE, $body['grant_type']);
+        $this->assertSame(self::ANNOUNCED_TOKEN_ENDPOINT, self::decodeJwt($body['assertion'], 1)['aud']);
     }
 
     public function testRegistersNothingWithoutConfiguration()
@@ -1294,6 +1440,22 @@ class SecurityOAuthBundleTest extends TestCase
     private static function decodeJwt(string $jwt, int $part): array
     {
         return json_decode(base64_decode(strtr(explode('.', $jwt)[$part], '-_', '+/')), true, 512, \JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * An authorization server whose metadata announce its token endpoint, and whose token endpoint issues a bearer token.
+     *
+     * @param list<array{string, string, mixed}> $requests The method, the URL and the body of each request
+     */
+    private static function createAuthorizationServer(array &$requests, string $issuer = self::ISSUER): MockHttpClient
+    {
+        return new MockHttpClient(static function (string $method, string $url, array $options) use (&$requests, $issuer): MockResponse {
+            $requests[] = [$method, $url, $options['body'] ?? null];
+
+            return 'GET' === $method
+                ? new JsonMockResponse(['issuer' => $issuer, 'token_endpoint' => self::ANNOUNCED_TOKEN_ENDPOINT])
+                : new JsonMockResponse(['access_token' => 'token-a', 'token_type' => 'Bearer', 'expires_in' => 3600]);
+        });
     }
 
     private static function registerFactoriesOfTheApplication(ContainerBuilder $container): void

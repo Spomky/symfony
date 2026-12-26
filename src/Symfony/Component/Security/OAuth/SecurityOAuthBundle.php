@@ -19,6 +19,7 @@ use Symfony\Component\Config\Definition\Configurator\DefinitionConfigurator;
 use Symfony\Component\DependencyInjection\Compiler\PassConfig;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\ContainerInterface;
+use Symfony\Component\DependencyInjection\Definition;
 use Symfony\Component\DependencyInjection\Exception\InvalidArgumentException;
 use Symfony\Component\DependencyInjection\Exception\LogicException;
 use Symfony\Component\DependencyInjection\Kernel\AbstractBundle;
@@ -44,6 +45,7 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
  * Declares the OAuth clients of the application, and the HTTP clients that present their access tokens.
  *
  * The configuration of a client is authoritative. Its token endpoint, its authentication and its type of access token are used as given, and nothing read from the server changes them.
+ * Without a token endpoint, the token endpoint is read from the metadata of the issuer (RFC 8414), and nothing else is.
  * Each type of access token, client authentication and grant is created by the factory tagged with its name, and the ones this package ships are tagged the same way.
  * The options of a type this package ships are checked by this configuration, those of a type of the application by its factory.
  *
@@ -53,7 +55,7 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
 class SecurityOAuthBundle extends AbstractBundle
 {
     /**
-     * The pool the access tokens are kept in, unless an HTTP client names another one.
+     * The pool the access tokens are kept in, unless an HTTP client names another one, and the metadata of the authorization servers.
      */
     private const POOL = RegisterTokenPoolPass::POOL;
 
@@ -138,14 +140,22 @@ class SecurityOAuthBundle extends AbstractBundle
                         && (isset($v['client_authentication']['client_secret_jwt']) || isset($v['client_authentication']['private_key_jwt'])))
                     ->thenInvalid('The OAuth "client_secret_jwt" and "private_key_jwt" methods require the "issuer" option.')
                 ->end()
+                ->validate()
+                    ->ifTrue(static fn (array $v): bool => !isset($v['token_endpoint']) && !isset($v['issuer']))
+                    ->thenInvalid('An OAuth client needs a "token_endpoint", or an "issuer" whose metadata announces it (RFC 8414).')
+                ->end()
                 ->children()
                     ->stringNode('token_endpoint')
-                        ->isRequired()
+                        ->defaultNull()
+                        ->beforeNormalization()
+                            ->ifNull()
+                            ->thenUnset()
+                        ->end()
                         ->validate()
-                            ->ifTrue(static fn (string $v): bool => self::isInsecureUrl($v, false))
+                            ->ifTrue(static fn (?string $v): bool => null !== $v && self::isInsecureUrl($v, false))
                             ->thenInvalid('The OAuth "token_endpoint" must use HTTPS, got %s. The client authentication and the tokens are only confidential over TLS. Use HTTPS, or a loopback host (localhost, 127.0.0.1, ::1 or a name under localhost) for local development.')
                         ->end()
-                        ->info('The URL of the token endpoint, used as given.')
+                        ->info('The URL of the token endpoint, used as given. Without it, the token endpoint is read from the metadata of "issuer" (RFC 8414).')
                     ->end()
                     ->scalarNode('client_id')
                         ->isRequired()
@@ -162,7 +172,7 @@ class SecurityOAuthBundle extends AbstractBundle
                             ->ifTrue(static fn (?string $v): bool => self::isInvalidIssuer($v))
                             ->thenInvalid('The OAuth "issuer" must be an issuer identifier, an HTTPS URL without query nor fragment (RFC 8414, Section 2), got %s. Use HTTPS, or a loopback host (localhost, 127.0.0.1, ::1 or a name under localhost) for local development.')
                         ->end()
-                        ->info('The issuer identifier of the authorization server (RFC 8414), which client assertions name as their audience (RFC 10070). Required by "client_secret_jwt" and "private_key_jwt".')
+                        ->info('The issuer identifier of the authorization server (RFC 8414), which client assertions name as their audience (RFC 10070). Required by "client_secret_jwt" and "private_key_jwt", and without "token_endpoint".')
                     ->end()
                     ->append(self::createClientAuthenticationNode())
                     ->append(self::createClientCertificateNode())
@@ -671,6 +681,7 @@ class SecurityOAuthBundle extends AbstractBundle
      * Registers the token endpoint of a client, and its access token type.
      *
      * The token endpoint and every HTTP client of the client get the same access token type, so that they share its DPoP nonces and cannot present the tokens as another type.
+     * Without a token endpoint, it is read with the HTTP client of the client from the metadata of the issuer, which is kept in the pool of the bundle.
      */
     private static function registerClient(ContainerBuilder $container, string $name, array $config): void
     {
@@ -695,7 +706,7 @@ class SecurityOAuthBundle extends AbstractBundle
         $container->register('security_oauth.client.'.$name, TokenEndpoint::class)
             ->setArguments([
                 new Reference($config['http_client']),
-                $config['token_endpoint'],
+                $config['token_endpoint'] ?? (new Definition(AuthorizationServerMetadata::class))->setArguments([new Reference($config['http_client']), new Reference(self::POOL), $config['issuer']]),
                 $config['client_id'],
                 self::registerType($container, 'security_oauth.client_authentication.'.$name, ClientAuthenticationInterface::class, 'security_oauth.client_authentication_factory', $config['client_authentication'], 'clients.'.$name.'.client_authentication', [$config['issuer']]),
                 self::registerType($container, 'security_oauth.token_type.'.$name, AccessTokenTypeInterface::class, 'security_oauth.access_token_type_factory', $config['token_type'], 'clients.'.$name.'.token_type'),

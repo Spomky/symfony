@@ -15,6 +15,7 @@ use Jose\Component\Core\JWK;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
+use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\Clock\MockClock;
 use Symfony\Component\HttpClient\Exception\TransportException as HttpClientTransportException;
 use Symfony\Component\HttpClient\MockHttpClient;
@@ -23,6 +24,7 @@ use Symfony\Component\HttpClient\Response\MockResponse;
 use Symfony\Component\Security\OAuth\AccessToken;
 use Symfony\Component\Security\OAuth\AccessTokenType\BearerTokenType;
 use Symfony\Component\Security\OAuth\AccessTokenType\DpopTokenType;
+use Symfony\Component\Security\OAuth\AuthorizationServerMetadata;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientAuthenticationInterface;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientSecretBasic;
 use Symfony\Component\Security\OAuth\ClientAuthentication\ClientSecretJwt;
@@ -34,6 +36,7 @@ use Symfony\Component\Security\OAuth\ClientAuthentication\TlsClientAuth;
 use Symfony\Component\Security\OAuth\ConfiguredIssuer;
 use Symfony\Component\Security\OAuth\DeviceAuthorization;
 use Symfony\Component\Security\OAuth\Dpop\DpopProofFactory;
+use Symfony\Component\Security\OAuth\Exception\AuthorizationServerMetadataException;
 use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException;
 use Symfony\Component\Security\OAuth\Exception\InvalidTokenResponseException;
 use Symfony\Component\Security\OAuth\Exception\LogicException;
@@ -62,6 +65,18 @@ class TokenEndpointTest extends TestCase
     private const DEVICE_AUTHORIZATION = ['device_code' => 'device-code-1', 'user_code' => 'WDJB-MJHT', 'verification_uri' => 'https://as.example.com/device', 'expires_in' => 1800];
 
     private const CERTIFICATE = ['local_cert' => '/path/to/client.pem', 'local_pk' => '/path/to/client.key', 'passphrase' => null];
+
+    private const METADATA_URL = 'https://as.example.com/.well-known/oauth-authorization-server';
+
+    private const METADATA = [
+        'issuer' => self::ISSUER,
+        'token_endpoint' => 'https://as.example.com/oauth2/token',
+        'device_authorization_endpoint' => 'https://as.example.com/oauth2/device',
+        'mtls_endpoint_aliases' => [
+            'token_endpoint' => 'https://mtls.as.example.com/oauth2/token',
+            'device_authorization_endpoint' => 'https://mtls.as.example.com/oauth2/device',
+        ],
+    ];
 
     private const JWK = [
         'kty' => 'EC',
@@ -707,6 +722,7 @@ class TokenEndpointTest extends TestCase
         $endpoint = new TokenEndpoint(new MockHttpClient(), self::TOKEN_ENDPOINT, 'client-id', new NoClientAuthentication(), $tokenType);
 
         $this->assertSame(self::TOKEN_ENDPOINT, $endpoint->getUrl());
+        $this->assertNull($endpoint->getMetadata());
         $this->assertSame('client-id', $endpoint->getClientId());
         $this->assertSame($tokenType, $endpoint->getAccessTokenType());
     }
@@ -716,6 +732,195 @@ class TokenEndpointTest extends TestCase
         $endpoint = new TokenEndpoint(new MockHttpClient(), self::TOKEN_ENDPOINT, 'client-id', new NoClientAuthentication());
 
         $this->assertInstanceOf(BearerTokenType::class, $endpoint->getAccessTokenType());
+    }
+
+    public function testRequestsATokenAtTheTokenEndpointOfTheMetadata()
+    {
+        $clientAuthentication = $this->createMock(ClientAuthenticationInterface::class);
+        $clientAuthentication->expects($this->once())
+            ->method('authenticate')
+            ->with('client-id', self::METADATA['token_endpoint'], $this->anything())
+            ->willReturnArgument(2);
+        $httpClient = $this->createHttpClient(new JsonMockResponse(self::METADATA), new JsonMockResponse(['access_token' => 'access-123', 'token_type' => 'Bearer']));
+        $metadata = new AuthorizationServerMetadata($httpClient, new ArrayAdapter(), self::ISSUER);
+        $endpoint = new TokenEndpoint($httpClient, $metadata, 'client-id', $clientAuthentication);
+
+        $this->assertSame('access-123', $endpoint->requestToken(new ClientCredentialsGrant())->getToken());
+
+        $this->assertSame([['GET', self::METADATA_URL], ['POST', self::METADATA['token_endpoint']]], array_map(static fn (array $request): array => [$request['method'], $request['url']], $this->requests));
+        $this->assertSame(self::METADATA['token_endpoint'], $endpoint->getUrl());
+        $this->assertSame($metadata, $endpoint->getMetadata());
+        $this->assertCount(2, $this->requests);
+    }
+
+    /**
+     * A JWT authorization grant without audience names the token endpoint, which RFC 10070, Section 4 allows for a grant.
+     */
+    public function testAJwtBearerGrantNamesTheTokenEndpointOfTheMetadata()
+    {
+        $endpoint = $this->createMetadataEndpoint(new JsonMockResponse(['access_token' => 'access-123', 'token_type' => 'Bearer']));
+
+        $endpoint->requestToken(new JwtBearerGrant(new JWK(self::JWK), 'issuer', null, [], [], [], 'ES256'));
+
+        $this->assertSame(self::METADATA['token_endpoint'], $this->requests[1]['url']);
+        $this->assertSame(self::METADATA['token_endpoint'], self::decodePayload(self::parseForm($this->requests[1]['options']['body'])['assertion'])['aud']);
+    }
+
+    public function testAClientPresentingACertificateRequestsATokenAtTheMutualTlsAliasOfTheMetadata()
+    {
+        $clientAuthentication = $this->createMock(ClientAuthenticationInterface::class);
+        $clientAuthentication->expects($this->once())
+            ->method('authenticate')
+            ->with('client-id', self::METADATA['mtls_endpoint_aliases']['token_endpoint'], $this->anything())
+            ->willReturnArgument(2);
+        $httpClient = $this->createHttpClient(new JsonMockResponse(self::METADATA), new JsonMockResponse(['access_token' => 'access-123', 'token_type' => 'DPoP']));
+        $endpoint = new TokenEndpoint($httpClient, new AuthorizationServerMetadata($httpClient, new ArrayAdapter(), self::ISSUER), 'client-id', $clientAuthentication, new DpopTokenType(new DpopProofFactory(new JWK(self::JWK), 'ES256')), self::CERTIFICATE);
+
+        $endpoint->requestToken(new ClientCredentialsGrant());
+
+        $this->assertSame(self::METADATA['mtls_endpoint_aliases']['token_endpoint'], $this->requests[1]['url']);
+        $this->assertSame(self::CERTIFICATE['local_cert'], $this->requests[1]['options']['local_cert']);
+        $this->assertSame(self::METADATA['mtls_endpoint_aliases']['token_endpoint'], self::decodePayload($this->sentHeader(1, 'DPoP'))['htu']);
+        $this->assertSame(self::METADATA['mtls_endpoint_aliases']['token_endpoint'], $endpoint->getUrl());
+    }
+
+    public function testReadsTheMetadataAgainForEachRequest()
+    {
+        $pool = new ArrayAdapter();
+        $httpClient = $this->createHttpClient(
+            new JsonMockResponse(self::METADATA),
+            new JsonMockResponse(['access_token' => 'access-1']),
+            new JsonMockResponse(['token_endpoint' => 'https://as.example.com/oauth2/v2/token'] + self::METADATA),
+            new JsonMockResponse(['access_token' => 'access-2']),
+        );
+        $endpoint = new TokenEndpoint($httpClient, new AuthorizationServerMetadata($httpClient, $pool, self::ISSUER), 'client-id', new ClientSecretBasic('client-secret'));
+
+        $endpoint->requestToken(new ClientCredentialsGrant());
+        $pool->clear();
+        $endpoint->requestToken(new ClientCredentialsGrant());
+
+        $this->assertSame([self::METADATA_URL, self::METADATA['token_endpoint'], self::METADATA_URL, 'https://as.example.com/oauth2/v2/token'], array_column($this->requests, 'url'));
+    }
+
+    /**
+     * TokenProvider then returns the token it keeps in the refresh window, as when the token endpoint cannot be reached.
+     */
+    #[DataProvider('provideMetadataTheClientCannotUse')]
+    public function testMetadataTheClientCannotUseFailTheTokenRequest(MockResponse $response, string $message)
+    {
+        try {
+            $this->createMetadataEndpointAnswering($response)->requestToken(new ClientCredentialsGrant());
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', TokenRequestException::class));
+        } catch (TokenRequestException $e) {
+            $this->assertSame(\sprintf('The token request could not be sent: "%s".', $message), $e->getMessage());
+            $this->assertInstanceOf(AuthorizationServerMetadataException::class, $e->getPrevious());
+            $this->assertSame($message, $e->getPrevious()->getMessage());
+            $this->assertNull($e->getError());
+            $this->assertNull($e->getResponse());
+        }
+
+        $this->assertSame([self::METADATA_URL], array_column($this->requests, 'url'));
+    }
+
+    public static function provideMetadataTheClientCannotUse(): iterable
+    {
+        yield 'metadata that cannot be read' => [new MockResponse('', ['http_code' => 503]), 'The authorization server metadata at "'.self::METADATA_URL.'" answered with the HTTP status code 503 instead of 200.'];
+        yield 'metadata naming another issuer' => [new JsonMockResponse(['issuer' => 'https://evil.example.com'] + self::METADATA), 'The authorization server metadata at "'.self::METADATA_URL.'" names the issuer "https://evil.example.com" instead of "https://as.example.com", so it is not used (RFC 8414, Section 3.3).'];
+        yield 'no token endpoint' => [new JsonMockResponse(['issuer' => self::ISSUER]), 'The authorization server "https://as.example.com" announces no "token_endpoint".'];
+        yield 'a token endpoint over HTTP' => [new JsonMockResponse(['token_endpoint' => 'http://as.example.com/oauth2/token'] + self::METADATA), 'The "token_endpoint" the authorization server "https://as.example.com" announces must use HTTPS, or HTTP on a loopback host when the issuer does, got "http://as.example.com/oauth2/token".'];
+    }
+
+    public function testTheUrlOfATokenEndpointThatCannotBeReadFromTheMetadataIsAnError()
+    {
+        $endpoint = $this->createMetadataEndpointAnswering(new MockResponse('', ['http_code' => 503]));
+
+        $this->expectException(AuthorizationServerMetadataException::class);
+        $this->expectExceptionMessage('answered with the HTTP status code 503 instead of 200.');
+
+        $endpoint->getUrl();
+    }
+
+    public function testRequestSendsToTheTokenEndpointOfTheMetadata()
+    {
+        $endpoint = $this->createMetadataEndpoint(new MockResponse(''), new MockResponse(''));
+
+        $endpoint->request(['token' => 'a-token']);
+        $endpoint->request(['response_type' => 'code'], [], 'https://as.example.com/par');
+
+        $this->assertSame([self::METADATA_URL, self::METADATA['token_endpoint'], 'https://as.example.com/par'], array_column($this->requests, 'url'));
+    }
+
+    public function testRequestFailsWhenTheTokenEndpointCannotBeReadFromTheMetadata()
+    {
+        $endpoint = $this->createMetadataEndpointAnswering(new JsonMockResponse(['issuer' => self::ISSUER]));
+
+        $this->expectException(AuthorizationServerMetadataException::class);
+        $this->expectExceptionMessage('The authorization server "https://as.example.com" announces no "token_endpoint".');
+
+        $endpoint->request(['response_type' => 'code'], [], 'https://as.example.com/par');
+    }
+
+    public function testRequestsADeviceAuthorizationAtTheEndpointOfTheMetadata()
+    {
+        $clientAuthentication = $this->createMock(ClientAuthenticationInterface::class);
+        $clientAuthentication->expects($this->exactly(2))
+            ->method('authenticate')
+            ->with('client-id', self::METADATA['token_endpoint'], $this->anything())
+            ->willReturnArgument(2);
+        $httpClient = $this->createHttpClient(new JsonMockResponse(self::METADATA), new JsonMockResponse(self::DEVICE_AUTHORIZATION), new JsonMockResponse(['access_token' => 'access-123']));
+        $endpoint = new TokenEndpoint($httpClient, new AuthorizationServerMetadata($httpClient, new ArrayAdapter(), self::ISSUER), 'client-id', $clientAuthentication);
+
+        [$token] = self::poll($endpoint, $endpoint->requestDeviceAuthorization(['read']));
+
+        $this->assertSame('access-123', $token->getToken());
+        $this->assertSame([self::METADATA_URL, self::METADATA['device_authorization_endpoint'], self::METADATA['token_endpoint']], array_column($this->requests, 'url'));
+        $this->assertSame('client_id=client-id&scope=read', $this->requests[1]['options']['body']);
+    }
+
+    public function testAClientPresentingACertificateRequestsADeviceAuthorizationAtTheMutualTlsAliasOfTheMetadata()
+    {
+        $clientAuthentication = $this->createMock(ClientAuthenticationInterface::class);
+        $clientAuthentication->expects($this->once())
+            ->method('authenticate')
+            ->with('client-id', self::METADATA['mtls_endpoint_aliases']['token_endpoint'], $this->anything())
+            ->willReturnArgument(2);
+        $httpClient = $this->createHttpClient(new JsonMockResponse(self::METADATA), new JsonMockResponse(self::DEVICE_AUTHORIZATION));
+        $endpoint = new TokenEndpoint($httpClient, new AuthorizationServerMetadata($httpClient, new ArrayAdapter(), self::ISSUER), 'client-id', $clientAuthentication, null, self::CERTIFICATE);
+
+        $endpoint->requestDeviceAuthorization();
+
+        $this->assertSame(self::METADATA['mtls_endpoint_aliases']['device_authorization_endpoint'], $this->requests[1]['url']);
+        $this->assertSame(self::CERTIFICATE['local_cert'], $this->requests[1]['options']['local_cert']);
+    }
+
+    public function testTheUrlOfTheDeviceAuthorizationEndpointWinsOverTheMetadata()
+    {
+        $endpoint = $this->createMetadataEndpoint(new JsonMockResponse(self::DEVICE_AUTHORIZATION));
+
+        $endpoint->requestDeviceAuthorization([], [], self::DEVICE_AUTHORIZATION_ENDPOINT);
+
+        $this->assertSame([self::METADATA_URL, self::DEVICE_AUTHORIZATION_ENDPOINT], array_column($this->requests, 'url'));
+    }
+
+    #[DataProvider('provideMetadataWithoutUsableDeviceAuthorizationEndpoint')]
+    public function testMetadataWithoutUsableDeviceAuthorizationEndpointFailTheRequest(array $document, string $message)
+    {
+        try {
+            $this->createMetadataEndpointAnswering(new JsonMockResponse($document))->requestDeviceAuthorization(['read']);
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', TokenRequestException::class));
+        } catch (TokenRequestException $e) {
+            $this->assertSame(\sprintf('The device authorization request could not be sent: "%s".', $message), $e->getMessage());
+            $this->assertInstanceOf(AuthorizationServerMetadataException::class, $e->getPrevious());
+        }
+
+        $this->assertSame([self::METADATA_URL], array_column($this->requests, 'url'));
+    }
+
+    public static function provideMetadataWithoutUsableDeviceAuthorizationEndpoint(): iterable
+    {
+        yield 'no device authorization endpoint' => [['issuer' => self::ISSUER, 'token_endpoint' => self::METADATA['token_endpoint']], 'The authorization server "https://as.example.com" announces no "device_authorization_endpoint".'];
+        yield 'a device authorization endpoint with a fragment' => [['device_authorization_endpoint' => 'https://as.example.com/oauth2/device#code'] + self::METADATA, 'The "device_authorization_endpoint" the authorization server "https://as.example.com" announces is not an absolute URL without fragment.'];
+        yield 'no token endpoint, which the client authentication is told' => [['issuer' => self::ISSUER, 'device_authorization_endpoint' => self::METADATA['device_authorization_endpoint']], 'The authorization server "https://as.example.com" announces no "token_endpoint".'];
     }
 
     public function testRequestsADeviceAuthorization()
@@ -804,7 +1009,7 @@ class TokenEndpointTest extends TestCase
             $this->createEndpoint()->requestDeviceAuthorization(['read']);
             $this->fail(\sprintf('Expected a "%s" to be thrown.', LogicException::class));
         } catch (LogicException $e) {
-            $this->assertSame('The URL of the device authorization endpoint must be given.', $e->getMessage());
+            $this->assertSame('The URL of the device authorization endpoint must be given to a token endpoint built without the metadata of its authorization server.', $e->getMessage());
         }
 
         $this->assertSame([], $this->requests);
@@ -1429,6 +1634,21 @@ class TokenEndpointTest extends TestCase
             $clientAuthentication ?? new ClientSecretBasic('client-secret'),
             new DpopTokenType(new DpopProofFactory(new JWK(self::JWK), 'ES256')),
         );
+    }
+
+    private function createMetadataEndpoint(MockResponse ...$responses): TokenEndpoint
+    {
+        return $this->createMetadataEndpointAnswering(new JsonMockResponse(self::METADATA), ...$responses);
+    }
+
+    /**
+     * Builds a token endpoint on metadata the first response answers, the others answering the requests that follow.
+     */
+    private function createMetadataEndpointAnswering(MockResponse $metadata, MockResponse ...$responses): TokenEndpoint
+    {
+        $httpClient = $this->createHttpClient($metadata, ...$responses);
+
+        return new TokenEndpoint($httpClient, new AuthorizationServerMetadata($httpClient, new ArrayAdapter(), self::ISSUER), 'client-id', new ClientSecretBasic('client-secret'));
     }
 
     private function createHttpClient(MockResponse ...$responses): MockHttpClient

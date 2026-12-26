@@ -17,7 +17,7 @@ use Symfony\Component\DependencyInjection\ContainerBuilder;
 use Symfony\Component\DependencyInjection\Reference;
 
 /**
- * Registers the pool the access tokens are kept in when a service references it, such as a token provider or the factory of a bridge.
+ * Registers the pool the access tokens are kept in when a service references it, such as a token provider, the metadata of an authorization server or the factory of a bridge.
  *
  * The pool is a child of "cache.app", and is not registered without it. A pool the application defines under that id is left alone.
  * It must run before CachePoolPass.

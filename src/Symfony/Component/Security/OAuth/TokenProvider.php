@@ -44,6 +44,9 @@ use Symfony\Contracts\HttpClient\Exception\ExceptionInterface as HttpClientExcep
  *
  * Without a pool, each call requests a token, invalidate() does nothing, and the lock factory is not used.
  *
+ * With a token endpoint read from the metadata of the authorization server, a token is kept under the issuer and the metadata URL, so that a kept token stays usable while the metadata cannot be read.
+ * Metadata that cannot be read in the refresh window is a failed request.
+ *
  * A token is kept and returned without its refresh token.
  * With a RefreshTokenGrant, the refresh token the server issues is saved in the store of the grant before the token is kept or returned, even from a response the token endpoint refuses, since the server has already consumed the old one.
  *
@@ -154,12 +157,14 @@ final class TokenProvider implements TokenProviderInterface
     /**
      * Hashes the token endpoint, the client, the type of token and the grant, which tell the tokens of this client apart from any other.
      *
+     * A token endpoint read from the metadata goes in as the issuer and the metadata URL, which reading no document gives, and the grant is given that URL.
      * A bound token goes under its confirmation, sorted by member, so instances bound to a new key never get a token bound to the old one.
      * Nothing secret goes in, neither the client authentication nor an assertion.
      */
     private function hashKey(): string
     {
-        $url = $this->tokenEndpoint->getUrl();
+        $metadata = $this->tokenEndpoint->getMetadata();
+        $url = $metadata?->getUrl() ?? $this->tokenEndpoint->getUrl();
         $tokenType = $this->tokenEndpoint->getAccessTokenType();
         $confirmation = $tokenType instanceof BoundTokenTypeInterface ? $tokenType->getConfirmation() : null;
 
@@ -168,7 +173,7 @@ final class TokenProvider implements TokenProviderInterface
         }
 
         return hash('sha256', json_encode([
-            $url,
+            null === $metadata ? $url : [$metadata->getIssuer(), $url],
             $this->tokenEndpoint->getClientId(),
             $tokenType->getTokenType(),
             $confirmation,
