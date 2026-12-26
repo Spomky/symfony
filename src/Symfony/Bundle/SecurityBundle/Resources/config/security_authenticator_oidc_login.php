@@ -102,6 +102,8 @@ return static function (ContainerConfigurator $container) {
                 abstract_arg('HTTP client options presenting the client certificate, or none'),
                 // replaced by the firewall proof factory, unless the firewall binds nothing to a key
                 null,
+                // replaced by the resource indicators of the firewall, unless it names none
+                [],
             ])
 
         // a client authentication method that has nothing to configure, so that

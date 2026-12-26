@@ -18,6 +18,7 @@ use Symfony\Component\Config\Definition\Builder\ArrayNodeDefinition;
 use Symfony\Component\Config\Definition\Exception\InvalidConfigurationException;
 use Symfony\Component\DependencyInjection\ChildDefinition;
 use Symfony\Component\DependencyInjection\ContainerBuilder;
+use Symfony\Component\DependencyInjection\ParameterBag\EnvPlaceholderParameterBag;
 use Symfony\Component\DependencyInjection\Reference;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\Security\Http\Authenticator\Oidc\OidcClientInterface;
@@ -247,6 +248,117 @@ class OidcLoginFactoryTest extends TestCase
         $this->assertFalse($finalizedConfig['refresh_access_token']['enabled']);
         $this->assertSame(30, $finalizedConfig['refresh_access_token']['leeway']);
         $this->assertArrayNotHasKey('max_age', $finalizedConfig);
+    }
+
+    public function testTheResourceDefaultsToNone()
+    {
+        $container = new ContainerBuilder();
+        $factory = new OidcLoginFactory();
+        $finalizedConfig = $this->processConfig([
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => 'app.client_authentication',
+        ], $factory);
+
+        $factory->createAuthenticator($container, 'main', $finalizedConfig, 'userprovider');
+
+        $this->assertSame([], $finalizedConfig['resource']);
+        $this->assertSame([], $container->getDefinition('security.authenticator.oidc_login.client.main')->getArgument(6));
+        $this->assertSame([], $container->getDefinition('security.authenticator.oidc_login.main')->getArgument(8)['resource']);
+    }
+
+    #[DataProvider('provideResources')]
+    public function testTheResourceIsGivenToTheClientAndTheAuthenticator(array|string $resource, array $expectedResources)
+    {
+        $container = new ContainerBuilder();
+        $factory = new OidcLoginFactory();
+        $finalizedConfig = $this->processConfig([
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => 'app.client_authentication',
+            'resource' => $resource,
+        ], $factory);
+
+        $factory->createAuthenticator($container, 'main', $finalizedConfig, 'userprovider');
+
+        $this->assertSame($expectedResources, $container->getDefinition('security.authenticator.oidc_login.client.main')->getArgument(6));
+        $this->assertSame($expectedResources, $container->getDefinition('security.authenticator.oidc_login.main')->getArgument(8)['resource']);
+    }
+
+    public static function provideResources(): iterable
+    {
+        yield 'a string' => ['https://api.example.com/', ['https://api.example.com/']];
+        yield 'a list' => [['https://cal.example.com/', 'https://contacts.example.com/'], ['https://cal.example.com/', 'https://contacts.example.com/']];
+        yield 'a query, which RFC 8707 only discourages' => ['https://api.example.com/?tenant=acme', ['https://api.example.com/?tenant=acme']];
+        yield 'a URN' => ['urn:example:api', ['urn:example:api']];
+    }
+
+    public function testTheResourceAcceptsAnEnvironmentVariable()
+    {
+        $placeholder = (new EnvPlaceholderParameterBag())->get('env(OIDC_RESOURCE)');
+
+        $finalizedConfig = $this->processConfig([
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => 'app.client_authentication',
+            'resource' => [$placeholder, 'https://api.example.com/'.$placeholder],
+        ], new OidcLoginFactory());
+
+        $this->assertSame([$placeholder, 'https://api.example.com/'.$placeholder], $finalizedConfig['resource']);
+    }
+
+    #[DataProvider('provideInvalidResources')]
+    public function testRejectsAResourceThatIsNotAnAbsoluteUriWithoutAFragment(mixed $resource, string $expectedMessage)
+    {
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage($expectedMessage);
+
+        $this->processConfig([
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => 'app.client_authentication',
+            'resource' => ['https://api.example.com/', $resource],
+        ], new OidcLoginFactory());
+    }
+
+    public static function provideInvalidResources(): iterable
+    {
+        yield 'a relative reference' => ['/api', 'The OIDC "resource" option takes absolute URIs without a fragment, as RFC 8707, Section 2 requires (got ["https:\/\/api.example.com\/","\/api"]).'];
+        yield 'a host without a scheme' => ['api.example.com', 'The OIDC "resource" option takes absolute URIs without a fragment'];
+        yield 'a fragment' => ['https://api.example.com/#app', 'The OIDC "resource" option takes absolute URIs without a fragment'];
+        yield 'an empty string' => ['', 'The OIDC "resource" option takes absolute URIs without a fragment'];
+        yield 'a value that is not a string' => [42, 'Invalid type for path "oidc-login.resource.1". Expected "string", but got "int".'];
+    }
+
+    public function testAuthorizationParamsCannotSetTheResourceWhenTheOptionIsSet()
+    {
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage('The OIDC "authorization_params" option cannot set "resource" when the "resource" option is set.');
+
+        $this->processConfig([
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => 'app.client_authentication',
+            'resource' => 'https://api.example.com/',
+            'authorization_params' => ['resource' => 'https://other.example.com/'],
+        ], new OidcLoginFactory());
+    }
+
+    public function testAuthorizationParamsMaySetTheResourceWithoutTheOption()
+    {
+        $container = new ContainerBuilder();
+        $factory = new OidcLoginFactory();
+        $finalizedConfig = $this->processConfig([
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => 'app.client_authentication',
+            'authorization_params' => ['resource' => 'https://api.example.com/'],
+        ], $factory);
+
+        $factory->createAuthenticator($container, 'main', $finalizedConfig, 'userprovider');
+
+        $this->assertSame(['resource' => 'https://api.example.com/'], $container->getDefinition('security.authenticator.oidc_login.main')->getArgument(9));
+        $this->assertSame([], $container->getDefinition('security.authenticator.oidc_login.client.main')->getArgument(6));
     }
 
     public function testMaxAgeAndAuthorizationParamsArePassedToTheAuthenticator()

@@ -34,7 +34,7 @@ interface OidcClientInterface
      * or nothing at all, as RFC 7009, Section 2.2 makes the answer of a revocation.
      *
      * @param string               $endpoint The metadata member naming the endpoint, e.g. "revocation_endpoint"
-     * @param array<string, mixed> $body     The form body, which the "client_id" is added to
+     * @param array<string, mixed> $body     The form body, which the "client_id" is added to; a list is sent as a repeated parameter
      * @param array<string, mixed> $options  The HttpClient options, over which the body, the
      *                                       redirects and what the registration contributes win
      *

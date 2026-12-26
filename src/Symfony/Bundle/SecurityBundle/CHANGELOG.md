@@ -1,6 +1,11 @@
 CHANGELOG
 =========
 
+8.3
+---
+
+ * Add the `resource` option to the `oidc_login` authenticator, sending the resource indicators of RFC 8707 with the authorization, code exchange and refresh requests
+
 8.2
 ---
 

@@ -29,6 +29,7 @@ use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\ClientAuthentica
 use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\ClientSecretJwt;
 use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\ClientSecretPost;
 use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\NoClientAuthentication;
+use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\PrivateKeyJwt;
 use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\SelfSignedTlsClientAuth;
 use Symfony\Component\Security\Http\OAuth2\ClientAuthentication\TlsClientAuth;
 use Symfony\Component\Security\Http\OAuth2\Dpop\DpopProofFactory;
@@ -48,6 +49,8 @@ class OidcClientTest extends TestCase
         'y' => 'KYl-qyZ26HobuYwlQh-r0iHX61thfP82qqEku7i0woo',
         'd' => 'iA_TV2zvftni_9aFAQwFO_9aypfJFCSpcCyevDvz220',
     ];
+
+    private const RESOURCES = ['https://api.example.com/', 'https://contacts.example.com/'];
 
     private OidcDiscovery $discovery;
     private HttpClientInterface $httpClient;
@@ -983,6 +986,231 @@ class OidcClientTest extends TestCase
         $client = $this->createClient(new ClientSecretJwt('a-client-secret-long-enough-for-hs256', 'HS256', 60, new MockClock()), $discovery);
 
         $client->request('revocation_endpoint', ['token' => 'a-token']);
+    }
+
+    public function testTheCodeExchangeRepeatsTheResources()
+    {
+        $mockResponse = new JsonMockResponse(['access_token' => 'access-123']);
+        $client = new OidcClient(new MockHttpClient($mockResponse), $this->discovery, 'test-client-id', new ClientSecretPost('test-client-secret'), [], null, self::RESOURCES);
+
+        $client->exchangeCode('auth-code', 'https://app.example.com/callback', 'a-code-verifier');
+
+        $requestOptions = $mockResponse->getRequestOptions();
+        $this->assertSame('client_id=test-client-id&grant_type=authorization_code&code=auth-code&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&code_verifier=a-code-verifier&resource=https%3A%2F%2Fapi.example.com%2F&resource=https%3A%2F%2Fcontacts.example.com%2F&client_secret=test-client-secret', $requestOptions['body']);
+        $this->assertSame(['Content-Type: application/x-www-form-urlencoded'], $requestOptions['normalized_headers']['content-type']);
+    }
+
+    public function testTheResourcesAreRepeatedWhateverTheirKeys()
+    {
+        $mockResponse = new JsonMockResponse(['access_token' => 'access-123']);
+        $client = new OidcClient(new MockHttpClient($mockResponse), $this->discovery, 'test-client-id', new ClientSecretPost('test-client-secret'), [], null, [1 => 'https://api.example.com/', 3 => 'https://contacts.example.com/']);
+
+        $client->exchangeCode('auth-code', 'https://app.example.com/callback');
+
+        $this->assertSame('client_id=test-client-id&grant_type=authorization_code&code=auth-code&redirect_uri=https%3A%2F%2Fapp.example.com%2Fcallback&resource=https%3A%2F%2Fapi.example.com%2F&resource=https%3A%2F%2Fcontacts.example.com%2F&client_secret=test-client-secret', $mockResponse->getRequestOptions()['body']);
+    }
+
+    public function testTheRefreshRepeatsTheResources()
+    {
+        $mockResponse = new JsonMockResponse(['access_token' => 'access-456']);
+        $client = new OidcClient(new MockHttpClient($mockResponse), $this->discovery, 'test-client-id', new ClientSecretPost('test-client-secret'), [], null, self::RESOURCES);
+
+        $client->refreshToken('refresh-123', ['openid', 'profile']);
+
+        $requestOptions = $mockResponse->getRequestOptions();
+        $this->assertSame('client_id=test-client-id&grant_type=refresh_token&refresh_token=refresh-123&scope=openid+profile&resource=https%3A%2F%2Fapi.example.com%2F&resource=https%3A%2F%2Fcontacts.example.com%2F&client_secret=test-client-secret', $requestOptions['body']);
+        $this->assertSame(['Content-Type: application/x-www-form-urlencoded'], $requestOptions['normalized_headers']['content-type']);
+    }
+
+    public function testASingleResourceIsSentOnce()
+    {
+        $mockResponse = new JsonMockResponse(['access_token' => 'access-456']);
+        $client = new OidcClient(new MockHttpClient($mockResponse), $this->discovery, 'test-client-id', new ClientSecretPost('test-client-secret'), [], null, ['https://api.example.com/']);
+
+        $client->refreshToken('refresh-123');
+
+        $this->assertSame('client_id=test-client-id&grant_type=refresh_token&refresh_token=refresh-123&resource=https%3A%2F%2Fapi.example.com%2F&client_secret=test-client-secret', $mockResponse->getRequestOptions()['body']);
+    }
+
+    public function testTheCodeExchangeLeavesItsBodyToTheHttpClientWithoutResources()
+    {
+        $response = $this->createStub(ResponseInterface::class);
+        $response->method('toArray')->willReturn(['access_token' => 'access-123']);
+
+        $this->httpClient->expects($this->once())
+            ->method('request')
+            ->with('POST', 'https://provider.example.com/token', $this->callback(function (array $options): bool {
+                $this->assertSame(['client_id' => 'test-client-id', 'grant_type' => 'authorization_code', 'code' => 'auth-code', 'redirect_uri' => 'https://app.example.com/callback', 'code_verifier' => 'a-code-verifier', 'client_secret' => 'test-client-secret'], $options['body']);
+                $this->assertArrayNotHasKey('headers', $options);
+
+                return true;
+            }))
+            ->willReturn($response);
+
+        $this->createClient()->exchangeCode('auth-code', 'https://app.example.com/callback', 'a-code-verifier');
+    }
+
+    public function testTheRefreshLeavesItsBodyToTheHttpClientWithoutResources()
+    {
+        $response = $this->createStub(ResponseInterface::class);
+        $response->method('toArray')->willReturn(['access_token' => 'access-456']);
+
+        $this->httpClient->expects($this->once())
+            ->method('request')
+            ->with('POST', 'https://provider.example.com/token', $this->callback(function (array $options): bool {
+                $this->assertSame(['client_id' => 'test-client-id', 'grant_type' => 'refresh_token', 'refresh_token' => 'refresh-123', 'client_secret' => 'test-client-secret'], $options['body']);
+                $this->assertArrayNotHasKey('headers', $options);
+
+                return true;
+            }))
+            ->willReturn($response);
+
+        $this->createClient()->refreshToken('refresh-123');
+    }
+
+    public function testTheClientAssertionIsAddedToTheEncodedBody()
+    {
+        $mockResponse = new JsonMockResponse(['access_token' => 'access-123']);
+        $client = new OidcClient(new MockHttpClient($mockResponse), $this->discovery, 'test-client-id', new PrivateKeyJwt(new JWK(self::DPOP_JWK), 'ES256'), [], null, self::RESOURCES);
+
+        $client->exchangeCode('auth-code', 'https://app.example.com/callback');
+
+        $pairs = explode('&', $mockResponse->getRequestOptions()['body']);
+        $this->assertSame(['client_id', 'grant_type', 'code', 'redirect_uri', 'resource', 'resource', 'client_assertion_type', 'client_assertion'], array_map(static fn (string $pair): string => explode('=', $pair, 2)[0], $pairs));
+        $this->assertSame('client_assertion_type=urn%3Aietf%3Aparams%3Aoauth%3Aclient-assertion-type%3Ajwt-bearer', $pairs[6]);
+        $this->assertSame('test-client-id', self::decodePayload(urldecode(substr($pairs[7], \strlen('client_assertion='))))['sub']);
+    }
+
+    public function testTheResourcesAreRepeatedInARequestCarryingAProof()
+    {
+        $mockResponse = new JsonMockResponse(['access_token' => 'access-456', 'token_type' => 'DPoP']);
+        $client = new OidcClient(new MockHttpClient($mockResponse), $this->discovery, 'client-id', new NoClientAuthentication(), [], new DpopProofFactory(new JWK(self::DPOP_JWK), 'ES256'), self::RESOURCES);
+
+        $client->refreshToken('refresh-123');
+
+        $requestOptions = $mockResponse->getRequestOptions();
+        $this->assertSame('client_id=client-id&grant_type=refresh_token&refresh_token=refresh-123&resource=https%3A%2F%2Fapi.example.com%2F&resource=https%3A%2F%2Fcontacts.example.com%2F', $requestOptions['body']);
+        $this->assertSame(['Content-Type: application/x-www-form-urlencoded'], $requestOptions['normalized_headers']['content-type']);
+        $this->assertSame('https://provider.example.com/token', self::decodePayload(substr($requestOptions['normalized_headers']['dpop'][0], \strlen('DPoP: ')))['htu']);
+    }
+
+    public function testRequestSendsAListAsARepeatedParameter()
+    {
+        $mockResponse = new JsonMockResponse(['access_token' => 'access-123']);
+        $client = new OidcClient(new MockHttpClient($mockResponse), $this->discovery, 'test-client-id', new ClientSecretPost('test-client-secret'));
+
+        $client->request('token_endpoint', ['grant_type' => 'client_credentials', 'audience' => ['api-1', 'api-2']]);
+
+        $requestOptions = $mockResponse->getRequestOptions();
+        $this->assertSame('client_id=test-client-id&grant_type=client_credentials&audience=api-1&audience=api-2&client_secret=test-client-secret', $requestOptions['body']);
+        $this->assertSame(['Content-Type: application/x-www-form-urlencoded'], $requestOptions['normalized_headers']['content-type']);
+    }
+
+    public function testRequestKeepsTheEncodingOfAnAssociativeArray()
+    {
+        $this->httpClient->expects($this->once())
+            ->method('request')
+            ->with('POST', 'https://provider.example.com/token', $this->callback(function (array $options): bool {
+                $this->assertSame(['client_id' => 'test-client-id', 'grant_type' => 'client_credentials', 'claims' => ['userinfo' => 'email'], 'client_secret' => 'test-client-secret'], $options['body']);
+                $this->assertArrayNotHasKey('headers', $options);
+
+                return true;
+            }))
+            ->willReturn(new JsonMockResponse(['access_token' => 'access-123']));
+
+        $this->createClient()->request('token_endpoint', ['grant_type' => 'client_credentials', 'claims' => ['userinfo' => 'email']]);
+    }
+
+    public function testRequestKeepsTheEncodingOfAnAssociativeArrayNextToAList()
+    {
+        $mockResponse = new JsonMockResponse(['access_token' => 'access-123']);
+        $client = new OidcClient(new MockHttpClient($mockResponse), $this->discovery, 'test-client-id', new ClientSecretPost('test-client-secret'));
+
+        $client->request('token_endpoint', ['grant_type' => 'client_credentials', 'audience' => ['api-1', 'api-2'], 'claims' => ['userinfo' => 'email']]);
+
+        $this->assertSame('client_id=test-client-id&grant_type=client_credentials&audience=api-1&audience=api-2&claims%5Buserinfo%5D=email&client_secret=test-client-secret', $mockResponse->getRequestOptions()['body']);
+    }
+
+    public function testTheEncodedBodyIsSentAsAFormWhateverTheHeadersOfTheOptions()
+    {
+        $mockResponse = new JsonMockResponse(['access_token' => 'access-123']);
+        $client = new OidcClient(new MockHttpClient($mockResponse), $this->discovery, 'test-client-id', new ClientSecretPost('test-client-secret'));
+
+        $client->request('token_endpoint', ['grant_type' => 'client_credentials', 'audience' => ['api-1', 'api-2']], ['headers' => ['Accept: application/json', 'Content-Type: text/plain']]);
+
+        $requestOptions = $mockResponse->getRequestOptions();
+        $this->assertSame(['Content-Type: application/x-www-form-urlencoded'], $requestOptions['normalized_headers']['content-type']);
+        $this->assertSame(['Accept: application/json'], $requestOptions['normalized_headers']['accept']);
+    }
+
+    #[DataProvider('provideAcceptedResources')]
+    public function testAcceptsAnAbsoluteUriWithoutAFragmentAsAResource(string $resource, string $expectedPair)
+    {
+        $mockResponse = new JsonMockResponse(['access_token' => 'access-456']);
+        $client = new OidcClient(new MockHttpClient($mockResponse), $this->discovery, 'test-client-id', new ClientSecretPost('test-client-secret'), [], null, [$resource]);
+
+        $client->refreshToken('refresh-123');
+
+        $this->assertContains($expectedPair, explode('&', $mockResponse->getRequestOptions()['body']));
+    }
+
+    public static function provideAcceptedResources(): iterable
+    {
+        yield 'an HTTPS URL' => ['https://api.example.com/app/', 'resource=https%3A%2F%2Fapi.example.com%2Fapp%2F'];
+        yield 'a query, which RFC 8707 only discourages' => ['https://api.example.com/?tenant=acme', 'resource=https%3A%2F%2Fapi.example.com%2F%3Ftenant%3Dacme'];
+        yield 'a URN' => ['urn:example:api', 'resource=urn%3Aexample%3Aapi'];
+    }
+
+    #[DataProvider('provideInvalidResources')]
+    public function testRejectsAResourceThatIsNotAnAbsoluteUriWithoutAFragment(mixed $resource, string $expectedMessage)
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage($expectedMessage);
+
+        new OidcClient($this->httpClient, $this->discovery, 'test-client-id', new ClientSecretPost('test-client-secret'), [], null, ['https://api.example.com/', $resource]);
+    }
+
+    public static function provideInvalidResources(): iterable
+    {
+        yield 'a relative reference' => ['/api', 'The OIDC resource indicator "/api" must be an absolute URI without a fragment'];
+        yield 'a host without a scheme' => ['api.example.com', 'The OIDC resource indicator "api.example.com" must be an absolute URI without a fragment'];
+        yield 'a fragment' => ['https://api.example.com/#app', 'The OIDC resource indicator "https://api.example.com/#app" must be an absolute URI without a fragment'];
+        yield 'an empty string' => ['', 'The OIDC resource indicator "" must be an absolute URI without a fragment'];
+        yield 'a value that is not a string' => [42, 'The OIDC resource indicator "int" must be an absolute URI without a fragment'];
+    }
+
+    /**
+     * RFC 8707, Section 2: "invalid_target" refuses the resources, not the refresh token.
+     */
+    public function testRefreshTokenReportsAnInvalidTargetAsAPlainFailure()
+    {
+        $client = new OidcClient(
+            new MockHttpClient(new JsonMockResponse(['error' => 'invalid_target'], ['http_code' => 400])),
+            $this->discovery,
+            'test-client-id',
+            new ClientSecretPost('test-client-secret'),
+            [],
+            null,
+            self::RESOURCES,
+        );
+
+        try {
+            $client->refreshToken('refresh-123');
+            $this->fail(\sprintf('Expected an "%s" to be thrown.', AuthenticationException::class));
+        } catch (AuthenticationException $e) {
+            $this->assertNotInstanceOf(OidcInvalidGrantException::class, $e);
+            $this->assertStringContainsString('The OIDC token endpoint request failed', $e->getMessage());
+        }
+    }
+
+    public function testTheCodeExchangeReportsAnInvalidTargetAsAPlainFailure()
+    {
+        $client = new OidcClient(new MockHttpClient(new JsonMockResponse(['error' => 'invalid_target'], ['http_code' => 400])), $this->discovery, 'test-client-id', new ClientSecretPost('test-client-secret'), [], null, self::RESOURCES);
+
+        $this->expectException(AuthenticationException::class);
+        $this->expectExceptionMessage('The OIDC token endpoint request failed');
+
+        $client->exchangeCode('auth-code', 'https://app.example.com/callback');
     }
 
     /**

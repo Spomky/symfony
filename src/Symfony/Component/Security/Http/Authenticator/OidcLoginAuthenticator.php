@@ -96,13 +96,21 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
             'pkce_method' => 'S256',
             'user_data_source' => 'userinfo',
             'user_identifier_claim' => 'sub',
+            'resource' => [],
         ], $options);
 
         if (!\in_array($this->options['pkce_method'], ['S256', 'plain'], true)) {
             throw new \InvalidArgumentException(\sprintf('Invalid PKCE method "%s": RFC 7636 defines "S256" and "plain" only.', $this->options['pkce_method']));
         }
 
-        if ($managed = array_intersect_key($authorizationParams, array_flip(self::MANAGED_PARAMS))) {
+        $this->options['resource'] = array_values((array) $this->options['resource']);
+        foreach ($this->options['resource'] as $resource) {
+            if (!\is_string($resource) || !preg_match('/^[a-zA-Z][a-zA-Z0-9+.-]*+:[^#]*+$/', $resource)) {
+                throw new \InvalidArgumentException(\sprintf('The OIDC resource indicator "%s" must be an absolute URI without a fragment (RFC 8707, Section 2).', \is_string($resource) ? $resource : get_debug_type($resource)));
+            }
+        }
+
+        if ($managed = array_intersect_key($authorizationParams, array_flip($this->getManagedParams()))) {
             throw new \InvalidArgumentException(\sprintf('The authorization request parameter(s) "%s" are managed by the authenticator and cannot be set through $authorizationParams.', implode('", "', array_keys($managed))));
         }
     }
@@ -205,6 +213,10 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
             $params['dpop_jkt'] = $this->dpopProofFactory->getKeyThumbprint();
         }
 
+        if ($this->options['resource']) {
+            $params['resource'] = $this->options['resource'];
+        }
+
         $extraParams = $this->authorizationParams;
 
         if (null !== $this->eventDispatcher) {
@@ -212,7 +224,7 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
             $this->eventDispatcher->dispatch($event);
             $extraParams = $event->getParams();
 
-            if ($managed = array_intersect_key($extraParams, array_flip(self::MANAGED_PARAMS))) {
+            if ($managed = array_intersect_key($extraParams, array_flip($this->getManagedParams()))) {
                 throw new \LogicException(\sprintf('A listener of "%s" set the authorization request parameter(s) "%s", which the authenticator manages and does not take from a listener.', OidcAuthorizationRequestEvent::class, implode('", "', array_keys($managed))));
             }
         }
@@ -242,7 +254,7 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
 
         $authorizationUrl = $authorizationEndpoint
             .(str_contains($authorizationEndpoint, '?') ? '&' : '?')
-            .http_build_query($params, '', '&', \PHP_QUERY_RFC3986);
+            .self::buildQuery($params);
 
         return new RedirectResponse($authorizationUrl);
     }
@@ -555,6 +567,36 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
         }
 
         return array_values(array_unique($scopes));
+    }
+
+    /**
+     * Encodes the authorization request, a list being sent as a repeated parameter (RFC 8707, Section 2.1).
+     *
+     * @param array<string, string|list<string>> $params
+     */
+    private static function buildQuery(array $params): string
+    {
+        $pairs = [];
+
+        foreach ($params as $name => $value) {
+            foreach (\is_array($value) && array_is_list($value) ? $value : [$value] as $item) {
+                if ('' !== $pair = http_build_query([$name => $item], '', '&', \PHP_QUERY_RFC3986)) {
+                    $pairs[] = $pair;
+                }
+            }
+        }
+
+        return implode('&', $pairs);
+    }
+
+    /**
+     * Returns the parameters of the authorization request the authenticator manages, "resource" included when the option sets it.
+     *
+     * @return list<string>
+     */
+    private function getManagedParams(): array
+    {
+        return $this->options['resource'] ? [...self::MANAGED_PARAMS, 'resource'] : self::MANAGED_PARAMS;
     }
 
     private function generateCodeVerifier(): string

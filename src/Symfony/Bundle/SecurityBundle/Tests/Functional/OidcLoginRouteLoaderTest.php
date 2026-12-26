@@ -279,6 +279,60 @@ class OidcLoginRouteLoaderTest extends AbstractWebTestCase
         $this->assertSame('access-123', $token->getAttribute('oauth2_access_token'));
     }
 
+    public function testTheStartRouteNamesTheResources()
+    {
+        $client = $this->createClient(['test_case' => 'OidcLoginRouteLoader', 'root_config' => 'config_oidc_resource.yml']);
+        $client->getContainer()->set(HttpClientInterface::class, new MockHttpClient($this->mockProvider([])));
+
+        $client->request('GET', '/oidc/start');
+
+        $this->assertStringContainsString('&resource=https%3A%2F%2Fapi.example.com%2F&resource=https%3A%2F%2Fcontacts.example.com%2F', $client->getResponse()->headers->get('Location'));
+    }
+
+    public function testTheAccessTokenIsRenewedForTheResources()
+    {
+        $client = $this->createClient(['test_case' => 'OidcLoginRouteLoader', 'root_config' => 'config_oidc_resource.yml']);
+        $client->loginUser(new InMemoryUser('john', 'test', ['ROLE_USER']), 'oidc', [
+            'oauth2_access_token' => 'access-123',
+            'oauth2_refresh_token' => 'refresh-123',
+            'oauth2_access_token_expires_at' => time() - 1,
+        ]);
+        $bodies = [];
+        $provider = $this->mockProvider(['access_token' => 'access-456', 'expires_in' => 300]);
+        $client->getContainer()->set(HttpClientInterface::class, new MockHttpClient(static function (string $method, string $url, array $options) use ($provider, &$bodies): MockResponse {
+            if (str_contains($url, '/token')) {
+                $bodies[] = $options['body'];
+            }
+
+            return $provider($method, $url);
+        }));
+        $client->getContainer()->get('security.token_storage')->setToken(null);
+
+        $client->request('GET', '/oidc/start');
+
+        $token = unserialize($client->getRequest()->getSession()->get('_security_oidc'));
+        $this->assertSame('access-456', $token->getAttribute('oauth2_access_token'));
+        $this->assertSame(['client_id=client_id&grant_type=refresh_token&refresh_token=refresh-123&resource=https%3A%2F%2Fapi.example.com%2F&resource=https%3A%2F%2Fcontacts.example.com%2F&client_secret=client_secret'], $bodies);
+    }
+
+    public function testTheUserStaysLoggedInWhenTheProviderRefusesTheResources()
+    {
+        $client = $this->createClient(['test_case' => 'OidcLoginRouteLoader', 'root_config' => 'config_oidc_resource.yml']);
+        $client->loginUser(new InMemoryUser('john', 'test', ['ROLE_USER']), 'oidc', [
+            'oauth2_access_token' => 'access-123',
+            'oauth2_refresh_token' => 'refresh-123',
+            'oauth2_access_token_expires_at' => time() - 1,
+        ]);
+        $client->getContainer()->set(HttpClientInterface::class, new MockHttpClient($this->mockProvider(['error' => 'invalid_target'], 400)));
+        $client->getContainer()->get('security.token_storage')->setToken(null);
+
+        $client->request('GET', '/oidc/start');
+
+        $token = unserialize($client->getRequest()->getSession()->get('_security_oidc'));
+        $this->assertSame('access-123', $token->getAttribute('oauth2_access_token'));
+        $this->assertSame('refresh-123', $token->getAttribute('oauth2_refresh_token'));
+    }
+
     private static function dpopKey(): JWK
     {
         return JWK::createFromJson('{"kty":"EC","crv":"P-256","x":"0QEAsI1wGI-dmYatdUZoWSRWggLEpyzopuhwk-YUnA4","y":"KYl-qyZ26HobuYwlQh-r0iHX61thfP82qqEku7i0woo","d":"iA_TV2zvftni_9aFAQwFO_9aypfJFCSpcCyevDvz220"}');

@@ -2784,6 +2784,34 @@ class SecurityExtensionTest extends TestCase
         $this->assertTrue($container->hasDefinition('security.authenticator.oidc_login.main'));
     }
 
+    public function testTheOidcLoginResourceAcceptsAnEnvironmentVariable()
+    {
+        $container = $this->getRawContainer();
+        $container->getCompilerPassConfig()->setOptimizationPasses([
+            new ValidateEnvPlaceholdersPass(),
+            new ResolveChildDefinitionsPass(),
+        ]);
+        $container->setParameter('env(SYMFONY_TEST_OIDC_RESOURCE)', 'https://api.example.com/');
+        $container->loadFromExtension('security', [
+            'providers' => ['oidc' => ['oidc' => null]],
+            'firewalls' => [
+                'main' => [
+                    'oidc_login' => [
+                        'provider_uri' => 'https://provider.example.com',
+                        'client_id' => 'app',
+                        'client_authentication' => 'app.client_authentication',
+                        'resource' => '%env(SYMFONY_TEST_OIDC_RESOURCE)%',
+                    ],
+                ],
+            ],
+        ]);
+
+        $container->compile();
+
+        $this->assertSame(['https://api.example.com/'], $container->resolveEnvPlaceholders($container->getDefinition('security.authenticator.oidc_login.client.main')->getArgument(6), true));
+        $this->assertSame(['https://api.example.com/'], $container->resolveEnvPlaceholders($container->getDefinition('security.authenticator.oidc_login.main')->getArgument(8)['resource'], true));
+    }
+
     public function testFirewallOptionsResolveEnvVars()
     {
         $container = $this->getRawContainer();

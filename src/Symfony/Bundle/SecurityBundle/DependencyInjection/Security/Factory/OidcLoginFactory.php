@@ -51,6 +51,10 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
                     && (true === ($v['client_authentication']['tls_client_auth'] ?? null) || true === ($v['client_authentication']['self_signed_tls_client_auth'] ?? null)))
                 ->thenInvalid('The OIDC "tls_client_auth" and "self_signed_tls_client_auth" methods require the "client_certificate" option.')
             ->end()
+            ->validate()
+                ->ifTrue(static fn (array $v): bool => [] !== ($v['resource'] ?? []) && isset($v['authorization_params']['resource']))
+                ->thenInvalid('The OIDC "authorization_params" option cannot set "resource" when the "resource" option is set.')
+            ->end()
         ;
 
         $node->children()
@@ -237,6 +241,16 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
                 ->scalarPrototype()->end()
                 ->defaultValue(['openid'])
                 ->info('The scopes of the authorization request, as a list or as a space-separated string. "openid" is always requested, as OIDC requires it; add e.g. "profile" or "email" to get the matching claims from the UserInfo endpoint, and map them onto your own user with a user provider.')
+            ->end()
+            ->arrayNode('resource')
+                ->beforeNormalization()->castToArray()->end()
+                ->stringPrototype()->end()
+                ->defaultValue([])
+                ->info('The resources the access token is meant for, as absolute URIs without a fragment (RFC 8707), sent with the authorization, code exchange and refresh requests. If the UserInfo endpoint refuses a token restricted to them, set "user_data_source" to "id_token".')
+                ->validate()
+                    ->ifTrue(static fn (array $v): bool => (bool) array_filter($v, static fn (string $resource): bool => !preg_match('/^[a-zA-Z][a-zA-Z0-9+.-]*+:[^#]*+$/', $resource) && !preg_match('/env_[a-f0-9]{16}_\w+_[a-f0-9]{32}/Ui', $resource)))
+                    ->thenInvalid('The OIDC "resource" option takes absolute URIs without a fragment, as RFC 8707, Section 2 requires (got %s).')
+                ->end()
             ->end()
             ->scalarNode('check_path')
                 ->resolvesAtCompileTime()
@@ -585,6 +599,7 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
             ->replaceArgument(3, new Reference($this->createClientAuthentication($container, $firewallName, $config['client_authentication'], new Reference($discoveryId))))
             ->replaceArgument(4, $certificateOptions)
             ->replaceArgument(5, $dpopProofFactory)
+            ->replaceArgument(6, $config['resource'])
         ;
         $container->registerAliasForArgument($oidcClientId, OidcClientInterface::class, $firewallName.'.oidc_client', $firewallName);
 
@@ -618,6 +633,7 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
         $options = array_intersect_key($config, $this->options);
         $options['firewall_name'] = $firewallName;
         $options['scope'] = $config['scope'];
+        $options['resource'] = $config['resource'];
         $options['user_data_source'] = $config['user_data_source'];
         $options['user_identifier_claim'] = $config['user_identifier_claim'];
         $options['pkce_enabled'] = $config['pkce']['enabled'];

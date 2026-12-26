@@ -55,7 +55,15 @@ final class OidcClient implements OidcClientInterface
     private readonly AccessTokenTypeInterface $accessTokenType;
 
     /**
+     * @var list<string>
+     */
+    private readonly array $resources;
+
+    /**
      * @param array<string, mixed> $certificateOptions The "local_cert", "local_pk" and "passphrase" HTTP client options of the client certificate, or none
+     * @param list<string>         $resources          The resources the tokens are meant for, sent with the code exchange and the refresh (RFC 8707)
+     *
+     * @throws \InvalidArgumentException When a resource is not an absolute URI without a fragment
      */
     public function __construct(
         private readonly HttpClientInterface $httpClient,
@@ -64,8 +72,17 @@ final class OidcClient implements OidcClientInterface
         private readonly ClientAuthenticationInterface $clientAuthentication,
         private readonly array $certificateOptions = [],
         ?DpopProofFactory $dpopProofFactory = null,
+        array $resources = [],
     ) {
         $this->accessTokenType = null === $dpopProofFactory ? new BearerTokenType() : new DpopTokenType($dpopProofFactory);
+
+        foreach ($resources as $resource) {
+            if (!\is_string($resource) || !preg_match('/^[a-zA-Z][a-zA-Z0-9+.-]*+:[^#]*+$/', $resource)) {
+                throw new \InvalidArgumentException(\sprintf('The OIDC resource indicator "%s" must be an absolute URI without a fragment (RFC 8707, Section 2).', \is_string($resource) ? $resource : get_debug_type($resource)));
+            }
+        }
+
+        $this->resources = array_values($resources);
     }
 
     public function getClientAuthenticationMethod(): string
@@ -76,6 +93,9 @@ final class OidcClient implements OidcClientInterface
     /**
      * The client is authenticated again on each attempt: a client assertion carries a "jti" a
      * provider remembers (RFC 7523, Section 3), so sending the same one twice is a replay.
+     *
+     * A body holding a list is encoded here, once the client authentication added its own
+     * parameters; any other body is left to the HTTP client.
      */
     public function request(string $endpoint, array $body = [], array $options = []): ResponseInterface
     {
@@ -93,6 +113,11 @@ final class OidcClient implements OidcClientInterface
                 $options = $this->accessTokenType->prepareTokenRequest($url, $options);
             }
 
+            if (\is_array($options['body'] ?? null) && array_filter($options['body'], static fn (mixed $value): bool => \is_array($value) && array_is_list($value))) {
+                $options['body'] = self::encodeForm($options['body']);
+                $options['headers']['Content-Type'] = 'application/x-www-form-urlencoded';
+            }
+
             return $this->httpClient->request('POST', $url, $this->certificateOptions + $options);
         });
     }
@@ -107,6 +132,10 @@ final class OidcClient implements OidcClientInterface
 
         if (null !== $codeVerifier) {
             $body['code_verifier'] = $codeVerifier;
+        }
+
+        if ($this->resources) {
+            $body['resource'] = $this->resources;
         }
 
         try {
@@ -129,6 +158,10 @@ final class OidcClient implements OidcClientInterface
 
         if ($scopes) {
             $body['scope'] = implode(' ', $scopes);
+        }
+
+        if ($this->resources) {
+            $body['resource'] = $this->resources;
         }
 
         try {
@@ -185,6 +218,26 @@ final class OidcClient implements OidcClientInterface
         }
 
         return $alias;
+    }
+
+    /**
+     * Encodes a form body, a list being sent as a repeated parameter (RFC 8707, Section 2).
+     *
+     * @param array<string, mixed> $body
+     */
+    private static function encodeForm(array $body): string
+    {
+        $pairs = [];
+
+        foreach ($body as $name => $value) {
+            foreach (\is_array($value) && array_is_list($value) ? $value : [$value] as $item) {
+                if ('' !== $pair = http_build_query([$name => $item], '', '&')) {
+                    $pairs[] = $pair;
+                }
+            }
+        }
+
+        return implode('&', $pairs);
     }
 
     /**

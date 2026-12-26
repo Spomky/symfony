@@ -2180,6 +2180,151 @@ class OidcLoginAuthenticatorTest extends TestCase
         $this->assertArrayNotHasKey('dpop_jkt', $params);
     }
 
+    public function testStartSendsTheResource()
+    {
+        $authenticator = $this->createAuthenticator(['resource' => 'https://api.example.com/']);
+
+        $this->assertSame(['https://api.example.com/'], $this->readResources($authenticator->start($this->createRequestWithSession('/protected'))));
+    }
+
+    public function testStartRepeatsTheResourcesInTheirOrder()
+    {
+        $authenticator = $this->createAuthenticator(['resource' => ['https://cal.example.com/', 'https://contacts.example.com/?tenant=acme']]);
+
+        $location = $authenticator->start($this->createRequestWithSession('/protected'))->getTargetUrl();
+
+        $this->assertStringContainsString('&resource=https%3A%2F%2Fcal.example.com%2F&resource=https%3A%2F%2Fcontacts.example.com%2F%3Ftenant%3Dacme', $location);
+        $this->assertSame(['https://cal.example.com/', 'https://contacts.example.com/?tenant=acme'], $this->readResources(new RedirectResponse($location)));
+    }
+
+    public function testStartRepeatsTheResourcesWhateverTheirKeys()
+    {
+        $authenticator = $this->createAuthenticator(['resource' => [1 => 'https://cal.example.com/', 3 => 'https://contacts.example.com/']]);
+
+        $location = $authenticator->start($this->createRequestWithSession('/protected'))->getTargetUrl();
+
+        $this->assertStringContainsString('&resource=https%3A%2F%2Fcal.example.com%2F&resource=https%3A%2F%2Fcontacts.example.com%2F', $location);
+    }
+
+    public function testStartSendsNoResourceWithoutTheOption()
+    {
+        $this->assertSame([], $this->readResources($this->createAuthenticator()->start($this->createRequestWithSession('/protected'))));
+    }
+
+    public function testTheAuthorizationRequestIsEncodedAsBeforeWithoutResources()
+    {
+        $authenticator = $this->createAuthenticator(['scope' => ['profile', 'email']], null, ['login_hint' => 'jane doe+1@example.com', 'ui_locales' => 'fr-FR en']);
+
+        $query = parse_url($authenticator->start($this->createRequestWithSession('/protected'))->getTargetUrl(), \PHP_URL_QUERY);
+        parse_str($query, $params);
+
+        $this->assertSame(http_build_query($params, '', '&', \PHP_QUERY_RFC3986), $query);
+        $this->assertStringContainsString('scope=openid%20profile%20email', $query);
+    }
+
+    public function testTheResourceOptionIsSentWithTheOtherParameters()
+    {
+        $authenticator = $this->createAuthenticator(['scope' => ['profile'], 'resource' => ['https://api.example.com/', 'urn:example:api']], null, ['prompt' => 'consent']);
+
+        $query = parse_url($authenticator->start($this->createRequestWithSession('/protected'))->getTargetUrl(), \PHP_URL_QUERY);
+
+        $this->assertSame(['response_type', 'client_id', 'redirect_uri', 'scope', 'state', 'nonce', 'code_challenge', 'code_challenge_method', 'resource', 'resource', 'prompt'], array_map(static fn (string $pair): string => explode('=', $pair, 2)[0], explode('&', $query)));
+        $this->assertStringContainsString('&scope=openid%20profile&', $query);
+        $this->assertStringContainsString('&resource=https%3A%2F%2Fapi.example.com%2F&resource=urn%3Aexample%3Aapi&prompt=consent', $query);
+    }
+
+    public function testAResourceOfTheAuthorizationParamsIsRejectedWhenTheOptionIsSet()
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('The authorization request parameter(s) "resource" are managed by the authenticator');
+
+        $this->createAuthenticator(['resource' => ['https://api.example.com/']], null, ['resource' => 'https://other.example.com/']);
+    }
+
+    public function testAResourceOfTheAuthorizationParamsIsSentAloneWithoutTheOption()
+    {
+        $authenticator = $this->createAuthenticator([], null, ['resource' => 'https://api.example.com/']);
+
+        $this->assertSame(['https://api.example.com/'], $this->readResources($authenticator->start($this->createRequestWithSession('/protected'))));
+    }
+
+    public function testAListenerCannotSetTheResourceWhenTheOptionIsSet()
+    {
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addListener(OidcAuthorizationRequestEvent::class, static function (OidcAuthorizationRequestEvent $event) {
+            $event->setParam('resource', 'https://other.example.com/');
+        });
+
+        $authenticator = $this->createAuthenticator(['resource' => ['https://api.example.com/']], null, [], null, null, $dispatcher);
+
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage('set the authorization request parameter(s) "resource", which the authenticator manages');
+
+        $authenticator->start($this->createRequestWithSession('/protected'));
+    }
+
+    public function testAListenerSetsTheResourceWithoutTheOption()
+    {
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addListener(OidcAuthorizationRequestEvent::class, static function (OidcAuthorizationRequestEvent $event) {
+            $event->setParam('resource', 'https://api.example.com/');
+        });
+
+        $authenticator = $this->createAuthenticator([], null, [], null, null, $dispatcher);
+
+        $this->assertSame(['https://api.example.com/'], $this->readResources($authenticator->start($this->createRequestWithSession('/protected'))));
+    }
+
+    #[DataProvider('provideInvalidResources')]
+    public function testRejectsAResourceThatIsNotAnAbsoluteUriWithoutAFragment(mixed $resource, string $expectedMessage)
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage($expectedMessage);
+
+        $this->createAuthenticator(['resource' => ['https://api.example.com/', $resource]]);
+    }
+
+    public static function provideInvalidResources(): iterable
+    {
+        yield 'a relative reference' => ['/api', 'The OIDC resource indicator "/api" must be an absolute URI without a fragment'];
+        yield 'a host without a scheme' => ['api.example.com', 'The OIDC resource indicator "api.example.com" must be an absolute URI without a fragment'];
+        yield 'a fragment' => ['https://api.example.com/#app', 'The OIDC resource indicator "https://api.example.com/#app" must be an absolute URI without a fragment'];
+        yield 'an empty string' => ['', 'The OIDC resource indicator "" must be an absolute URI without a fragment'];
+        yield 'a value that is not a string' => [42, 'The OIDC resource indicator "int" must be an absolute URI without a fragment'];
+    }
+
+    public function testAuthenticateReportsAnInvalidTargetLikeAnyProviderError()
+    {
+        $state = bin2hex(random_bytes(16));
+        $request = Request::create('/oidc/callback?error=invalid_target&state='.$state);
+        $session = new Session(new MockArraySessionStorage());
+        $session->set('_security.oidc_login.main.attempt.'.$state, ['nonce' => 'nonce', 'code_verifier' => 'verifier']);
+        $request->setSession($session);
+
+        $this->expectException(AuthenticationException::class);
+        $this->expectExceptionMessage('OIDC provider returned an error: "invalid_target"');
+
+        $this->createAuthenticator(['resource' => ['https://api.example.com/']])->authenticate($request);
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function readResources(Response $response): array
+    {
+        $this->assertInstanceOf(RedirectResponse::class, $response);
+
+        $resources = [];
+        foreach (explode('&', (string) parse_url($response->getTargetUrl(), \PHP_URL_QUERY)) as $pair) {
+            [$name, $value] = explode('=', $pair, 2) + [1 => ''];
+            if ('resource' === rawurldecode($name)) {
+                $resources[] = rawurldecode($value);
+            }
+        }
+
+        return $resources;
+    }
+
     private function createRequestWithSession(string $uri): Request
     {
         $request = Request::create($uri);

@@ -5,6 +5,8 @@ CHANGELOG
 ---
 
  * Deprecate denying access to a request that matches an `access_control` rule requiring only `PUBLIC_ACCESS`, such requests will always be granted in 9.0
+ * Add the `$resources` argument of `OidcClient` and the `resource` option of `OidcLoginAuthenticator`, sending the resource indicators of RFC 8707 with the authorization, code exchange and refresh requests
+ * Send a list in the body of `OidcClient::request()` as a repeated parameter instead of `name[0]=`
 
 8.2
 ---
