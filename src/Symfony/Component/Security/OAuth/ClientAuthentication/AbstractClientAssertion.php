@@ -28,8 +28,8 @@ use Symfony\Component\Security\OAuth\JwtSigner;
  * holding a key the provider only knows the public half of, {@see ClientSecretJwt} the
  * shared secret itself.
  *
- * The provider is named by its issuer identifier when the constructor is given an issuer provider, and by the token endpoint otherwise.
- * The class defaults to the token endpoint because it cannot resolve an issuer on its own, while the "oidc_login" firewall defaults to the issuer.
+ * The provider is named by its issuer identifier, given as a string or by an issuer provider.
+ * Naming the token endpoint instead, without an issuer, is deprecated, as RFC 10070, Section 4 forbids it.
  *
  * The assertion is single use: it carries a "jti" and a lifetime of a minute by default,
  * which is what RFC 7523, Section 3, item 7 lets the provider reject a replay against.
@@ -61,22 +61,30 @@ abstract class AbstractClientAssertion implements ClientAuthenticationInterface
     private readonly JwtSigner $signer;
 
     /**
-     * @param JWK                      $signingKey The key the assertion is signed with
-     * @param Algorithm                $algorithm  The algorithm it is signed with, which the subclass picked from
-     *                                             the ones its method allows, see {@see createAlgorithm()}
-     * @param int                      $lifetime   How long the assertion is valid, in seconds; it is built for one
-     *                                             request and sent right away, so it is short by design
-     * @param ?IssuerProviderInterface $issuer     The issuer identifier of the provider, which the assertion names as its audience, typed {@see EXPLICIT_TYPE}, or null to name the endpoint the request is made to, untyped, see {@see createAssertion()}
+     * @param JWK                                 $signingKey The key the assertion is signed with
+     * @param Algorithm                           $algorithm  The algorithm it is signed with, which the subclass picked from
+     *                                                        the ones its method allows, see {@see createAlgorithm()}
+     * @param int                                 $lifetime   How long the assertion is valid, in seconds; it is built for one
+     *                                                        request and sent right away, so it is short by design
+     * @param IssuerProviderInterface|string|null $issuer     The issuer identifier of the provider, which the assertion names as its audience, typed {@see EXPLICIT_TYPE}, or null to name the endpoint the request is made to, untyped, which is deprecated since RFC 10070 forbids it, see {@see createAssertion()}
      */
     protected function __construct(
         JWK $signingKey,
         Algorithm $algorithm,
         private readonly int $lifetime,
         private readonly ?ClockInterface $clock,
-        private readonly ?IssuerProviderInterface $issuer = null,
+        private readonly IssuerProviderInterface|string|null $issuer = null,
     ) {
         if (0 >= $lifetime) {
             throw new InvalidArgumentException(\sprintf('The lifetime of an OAuth2 client assertion must be a positive number of seconds, got %d.', $lifetime));
+        }
+
+        if ('' === $issuer) {
+            throw new InvalidArgumentException('The issuer identifier an OAuth2 client assertion names as its audience cannot be empty.');
+        }
+
+        if (null === $issuer) {
+            trigger_deprecation('symfony/security-oauth', '8.3', 'Not passing an issuer to "%s" is deprecated, as RFC 10070 forbids the token endpoint as the audience of a client assertion. The issuer will be required in 9.0.', static::class);
         }
 
         $this->signer = new JwtSigner($signingKey, $algorithm);
@@ -132,8 +140,7 @@ abstract class AbstractClientAssertion implements ClientAuthenticationInterface
      * because an assertion made for one endpoint of a provider is otherwise an assertion for
      * every other endpoint of that same provider. Without one it is the endpoint the request
      * is about to be made to, the value Section 3, item 3 and OIDC Core 1.0, Section 9 allowed
-     * a provider to expect: nothing here can resolve an issuer on its own, so the default of an
-     * application lives in the firewall configuration rather than here.
+     * a provider to expect. RFC 10070, Section 4 forbids it, so this is deprecated.
      *
      * The "kid" header is set whenever the key carries one, so that a provider holding
      * several public keys for the client knows which one verifies the signature without
@@ -148,7 +155,7 @@ abstract class AbstractClientAssertion implements ClientAuthenticationInterface
         $claims = [
             'iss' => $clientId,
             'sub' => $clientId,
-            'aud' => $this->issuer?->getIssuer() ?? $tokenEndpoint,
+            'aud' => ($this->issuer instanceof IssuerProviderInterface ? $this->issuer->getIssuer() : $this->issuer) ?? $tokenEndpoint,
             'jti' => bin2hex(random_bytes(16)),
             'iat' => $now,
             'exp' => $now + $this->lifetime,

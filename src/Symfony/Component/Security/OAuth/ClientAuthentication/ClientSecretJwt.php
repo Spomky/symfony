@@ -42,19 +42,19 @@ final class ClientSecretJwt extends AbstractClientAssertion
      * exercised once on the key instead, so that a secret it refuses fails on the service
      * rather than on the first token request made with it.
      *
-     * @param string                   $clientSecret The secret shared with the provider, used as the HMAC key
-     * @param string                   $algorithm    The JWA name of the MAC algorithm, which must be one the provider lists
-     *                                               in the "token_endpoint_auth_signing_alg_values_supported" of its metadata
-     * @param int                      $lifetime     How long the assertion is valid, in seconds
-     * @param ?ClockInterface          $clock        The clock the assertion is dated with
-     * @param ?IssuerProviderInterface $issuer       The issuer identifier of the provider, which the assertion names as its audience, or null to name the endpoint the request is made to
+     * @param string                              $clientSecret The secret shared with the provider, used as the HMAC key
+     * @param string                              $algorithm    The JWA name of the MAC algorithm, which must be one the provider lists
+     *                                                          in the "token_endpoint_auth_signing_alg_values_supported" of its metadata
+     * @param int                                 $lifetime     How long the assertion is valid, in seconds
+     * @param ?ClockInterface                     $clock        The clock the assertion is dated with
+     * @param IssuerProviderInterface|string|null $issuer       The issuer identifier of the provider, which the assertion names as its audience. Without it, the assertion names the endpoint the request is made to, which is deprecated since RFC 10070 forbids it
      */
     public function __construct(
         #[\SensitiveParameter] string $clientSecret,
         string $algorithm = 'HS256',
         int $lifetime = 60,
         ?ClockInterface $clock = null,
-        ?IssuerProviderInterface $issuer = null,
+        IssuerProviderInterface|string|null $issuer = null,
     ) {
         if (!class_exists(JWSBuilder::class)) {
             throw new LogicException('You cannot authenticate an OAuth2 client with the "client_secret_jwt" method since the "web-token/jwt-library" package is not installed. Try running "composer require web-token/jwt-library".');

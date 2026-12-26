@@ -267,6 +267,24 @@ Security
    Such requests are already granted without calling the voters on lazy firewalls; in 9.0 they will always be granted.
    Use a request listener to block them instead
  * Deprecate `ClientAuthenticationInterface`, `ClientSecretBasic`, `ClientSecretPost`, `ClientSecretJwt`, `PrivateKeyJwt`, `NoClientAuthentication`, `TlsClientAuth`, `SelfSignedTlsClientAuth` and `DpopProofFactory` from the `Symfony\Component\Security\Http\OAuth2` namespace, use their counterparts from the `Symfony\Component\Security\OAuth` namespace of the `symfony/security-oauth` package instead. The new `PrivateKeyJwt` and `ClientSecretJwt` take an `IssuerProviderInterface` as their fifth argument instead of an `OidcDiscovery`, which implements it, so the call does not change.
+ * Deprecate not passing an issuer to `PrivateKeyJwt` and `ClientSecretJwt` of `symfony/security-oauth`.
+   Their assertion then names the token endpoint, which RFC 10070 forbids as its audience.
+   Pass the issuer identifier of the authorization server as their fifth argument, as a string or as an `IssuerProviderInterface` such as `OidcDiscovery`; it will be required in 9.0
+
+   ```php
+   // before
+   new PrivateKeyJwt($key, 'ES256');
+
+   // after
+   new PrivateKeyJwt($key, 'ES256', 60, null, 'https://auth.example.com');
+   ```
+
+SecurityBundle
+--------------
+
+ * Deprecate the `audience` option of the `client_secret_jwt` and `private_key_jwt` client authentications of `oidc_login`.
+   In 9.0, the assertion will always name the issuer the discovery announces, which RFC 10070 makes its only audience.
+   Remove the option. For a provider that refuses the issuer, set the `id` option to a client authentication of your own
 
 Validator
 ---------

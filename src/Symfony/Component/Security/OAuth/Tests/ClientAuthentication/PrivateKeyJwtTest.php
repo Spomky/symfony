@@ -13,7 +13,9 @@ namespace Symfony\Component\Security\OAuth\Tests\ClientAuthentication;
 
 use Jose\Component\Core\JWK;
 use Jose\Component\Signature\Algorithm\ES256;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
 use PHPUnit\Framework\TestCase;
 use Symfony\Bridge\PhpUnit\ClockMock;
@@ -26,6 +28,8 @@ use Symfony\Component\Security\OAuth\IssuerProviderInterface;
 #[RequiresPhpExtension('openssl')]
 class PrivateKeyJwtTest extends TestCase
 {
+    private const ISSUER = 'https://provider.example.com';
+
     private const PRIVATE_JWK = [
         'kty' => 'EC',
         'crv' => 'P-256',
@@ -61,10 +65,10 @@ class PrivateKeyJwtTest extends TestCase
     /**
      * The client is both the issuer and the subject of the assertion.
      *
-     * RFC 7523, Section 3 also makes the token endpoint the request goes to the audience, so
-     * that the provider it is sent to is the only one that can use it.
+     * RFC 10070, Section 4 makes the issuer identifier of the provider the audience, so that
+     * the provider it is sent to is the only one that can use it.
      */
-    public function testNamesTheClientAsIssuerAndSubjectAndTheTokenEndpointAsAudience()
+    public function testNamesTheClientAsIssuerAndSubjectAndTheProviderAsAudience()
     {
         $options = $this->createClientAuthentication()->authenticate('test-client-id', 'https://provider.example.com/token', ['body' => []]);
 
@@ -72,7 +76,7 @@ class PrivateKeyJwtTest extends TestCase
 
         $this->assertSame('test-client-id', $claims['iss']);
         $this->assertSame('test-client-id', $claims['sub']);
-        $this->assertSame('https://provider.example.com/token', $claims['aud']);
+        $this->assertSame(self::ISSUER, $claims['aud']);
     }
 
     public function testSignsTheAssertionWithThePrivateKeyOfTheClient()
@@ -83,7 +87,7 @@ class PrivateKeyJwtTest extends TestCase
 
         $this->assertTrue((new ES256())->verify(new JWK(self::PRIVATE_JWK), $header.'.'.$payload, self::decodeBase64Url($signature)));
         $this->assertFalse((new ES256())->verify(new JWK(self::FOREIGN_PUBLIC_JWK), $header.'.'.$payload, self::decodeBase64Url($signature)));
-        $this->assertSame(['alg' => 'ES256'], self::decodeHeader($options['body']['client_assertion']));
+        $this->assertSame(['alg' => 'ES256', 'typ' => 'client-authentication+jwt'], self::decodeHeader($options['body']['client_assertion']));
     }
 
     /**
@@ -94,7 +98,7 @@ class PrivateKeyJwtTest extends TestCase
      */
     public function testSetsTheKeyIdentifierHeaderOnlyWhenTheKeyCarriesOne()
     {
-        $named = new PrivateKeyJwt(new JWK(self::PRIVATE_JWK + ['kid' => 'client-signing-key']), 'ES256');
+        $named = new PrivateKeyJwt(new JWK(self::PRIVATE_JWK + ['kid' => 'client-signing-key']), 'ES256', 60, null, self::ISSUER);
         $options = $named->authenticate('test-client-id', 'https://provider.example.com/token', ['body' => []]);
 
         $this->assertSame('client-signing-key', self::decodeHeader($options['body']['client_assertion'])['kid']);
@@ -106,7 +110,7 @@ class PrivateKeyJwtTest extends TestCase
 
     public function testDatesTheAssertionWithTheClockAndExpiresItAfterTheGivenLifetime()
     {
-        $clientAuthentication = new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256', 30, new MockClock('2026-09-08 10:00:00'));
+        $clientAuthentication = new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256', 30, new MockClock('2026-09-08 10:00:00'), self::ISSUER);
 
         $claims = self::decodePayload($clientAuthentication->authenticate('test-client-id', 'https://provider.example.com/token', ['body' => []])['body']['client_assertion']);
 
@@ -119,7 +123,7 @@ class PrivateKeyJwtTest extends TestCase
     {
         ClockMock::withClockMock(strtotime('2026-09-08 10:00:00 UTC'));
 
-        $claims = self::decodePayload((new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256', 30))->authenticate('test-client-id', 'https://provider.example.com/token', ['body' => []])['body']['client_assertion']);
+        $claims = self::decodePayload((new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256', 30, null, self::ISSUER))->authenticate('test-client-id', 'https://provider.example.com/token', ['body' => []])['body']['client_assertion']);
 
         $this->assertSame(strtotime('2026-09-08 10:00:00 UTC'), $claims['iat']);
         $this->assertSame(strtotime('2026-09-08 10:00:30 UTC'), $claims['exp']);
@@ -133,7 +137,7 @@ class PrivateKeyJwtTest extends TestCase
      */
     public function testGivesEveryAssertionAnIdentifierOfItsOwn()
     {
-        $clientAuthentication = new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256', 60, new MockClock('2026-09-08 10:00:00'));
+        $clientAuthentication = new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256', 60, new MockClock('2026-09-08 10:00:00'), self::ISSUER);
 
         $first = self::decodePayload($clientAuthentication->authenticate('test-client-id', 'https://provider.example.com/token', ['body' => []])['body']['client_assertion']);
         $second = self::decodePayload($clientAuthentication->authenticate('test-client-id', 'https://provider.example.com/token', ['body' => []])['body']['client_assertion']);
@@ -261,15 +265,64 @@ class PrivateKeyJwtTest extends TestCase
     }
 
     /**
-     * The type signals compliance with draft-ietf-oauth-rfc7523bis, which forbids the token endpoint as the audience.
+     * An issuer identifier known in advance is given as a string, typed as one given by an issuer provider.
      */
-    public function testTypesNothingWhenTheAssertionNamesTheEndpoint()
+    public function testNamesAnIssuerGivenAsAString()
     {
-        $clientAuthentication = $this->createClientAuthentication();
+        $options = $this->createClientAuthentication('https://provider.example.com/realms/acme')->authenticate('test-client-id', 'https://provider.example.com/token', ['body' => []]);
 
-        $options = $clientAuthentication->authenticate('test-client-id', 'https://provider.example.com/token', ['body' => []]);
+        $this->assertSame('https://provider.example.com/realms/acme', self::decodePayload($options['body']['client_assertion'])['aud']);
+        $this->assertSame('client-authentication+jwt', self::decodeHeader($options['body']['client_assertion'])['typ']);
+    }
 
-        $this->assertArrayNotHasKey('typ', self::decodeHeader($options['body']['client_assertion']));
+    public function testRejectsAnEmptyIssuer()
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('The issuer identifier an OAuth2 client assertion names as its audience cannot be empty.');
+
+        $this->createClientAuthentication('');
+    }
+
+    public function testTriggersNoDeprecationWithAnIssuer()
+    {
+        $deprecations = [];
+        set_error_handler(static function (int $type, string $message) use (&$deprecations): bool {
+            $deprecations[] = $message;
+
+            return true;
+        }, \E_USER_DEPRECATED);
+
+        try {
+            $this->createClientAuthentication($this->createIssuerProvider(self::ISSUER));
+            $this->createClientAuthentication(self::ISSUER);
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertSame([], $deprecations);
+    }
+
+    /**
+     * RFC 10070, Section 4 forbids the token endpoint as the audience, which the assertion still names, untyped, until 9.0.
+     */
+    #[DataProvider('provideConstructionsWithoutIssuer')]
+    #[Group('legacy')]
+    #[IgnoreDeprecations]
+    public function testNamingTheTokenEndpointIsDeprecated(\Closure $construct)
+    {
+        $this->expectUserDeprecationMessage('Since symfony/security-oauth 8.3: Not passing an issuer to "Symfony\Component\Security\OAuth\ClientAuthentication\PrivateKeyJwt" is deprecated, as RFC 10070 forbids the token endpoint as the audience of a client assertion. The issuer will be required in 9.0.');
+
+        $options = $construct()->authenticate('test-client-id', 'https://provider.example.com/token', ['body' => []]);
+
+        $claims = self::decodePayload($options['body']['client_assertion']);
+        $this->assertSame(['test-client-id', 'test-client-id', 'https://provider.example.com/token'], [$claims['iss'], $claims['sub'], $claims['aud']]);
+        $this->assertSame(['alg' => 'ES256'], self::decodeHeader($options['body']['client_assertion']));
+    }
+
+    public static function provideConstructionsWithoutIssuer(): iterable
+    {
+        yield 'the argument omitted' => [static fn (): PrivateKeyJwt => new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256')];
+        yield 'null' => [static fn (): PrivateKeyJwt => new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256', 60, null, null)];
     }
 
     private function createIssuerProvider(string $issuer): IssuerProviderInterface
@@ -280,7 +333,7 @@ class PrivateKeyJwtTest extends TestCase
         return $issuerProvider;
     }
 
-    private function createClientAuthentication(?IssuerProviderInterface $issuer = null): PrivateKeyJwt
+    private function createClientAuthentication(IssuerProviderInterface|string $issuer = self::ISSUER): PrivateKeyJwt
     {
         return new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256', 60, null, $issuer);
     }

@@ -16,3 +16,5 @@ CHANGELOG
  * Add `RefreshTokenGrant`, which presents the refresh token of a `RefreshTokenStoreInterface`, where `TokenProvider` saves the one the server issues in its place
  * Add `TokenEndpoint::requestDeviceAuthorization()`, which returns a `DeviceAuthorization`, and `DeviceCodeGrant`, for the device authorization grant of RFC 8628
  * Add `TokenExchangeGrant`, for the token exchange grant of RFC 8693, which reads its subject token and its actor token from a `TokenSourceInterface` for each request
+ * Accept the issuer identifier as a string in `PrivateKeyJwt` and `ClientSecretJwt`
+ * Deprecate not passing an issuer to `PrivateKeyJwt` and `ClientSecretJwt`, whose assertion then names the token endpoint, which RFC 10070 forbids

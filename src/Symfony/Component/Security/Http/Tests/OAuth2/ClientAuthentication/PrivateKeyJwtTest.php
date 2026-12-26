@@ -13,6 +13,7 @@ namespace Symfony\Component\Security\Http\Tests\OAuth2\ClientAuthentication;
 
 use Jose\Component\Core\JWK;
 use Jose\Component\Signature\Algorithm\ES256;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use PHPUnit\Framework\Attributes\RequiresPhpExtension;
@@ -53,20 +54,41 @@ class PrivateKeyJwtTest extends TestCase
         $this->assertTrue((new ES256())->verify(new JWK(self::PRIVATE_JWK), $header.'.'.$payload, self::decodeBase64Url($signature)));
     }
 
-    public function testNamesTheTokenEndpointWithoutADiscovery()
+    /**
+     * The deprecated name gets the deprecation of the class it aliases, and the token endpoint until 9.0.
+     */
+    #[DataProvider('provideConstructionsWithoutADiscovery')]
+    public function testNamesTheTokenEndpointWithoutADiscovery(\Closure $construct)
     {
-        $clientAuthentication = new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256');
+        $this->expectUserDeprecationMessage('Since symfony/security-oauth 8.3: Not passing an issuer to "Symfony\Component\Security\OAuth\ClientAuthentication\PrivateKeyJwt" is deprecated, as RFC 10070 forbids the token endpoint as the audience of a client assertion. The issuer will be required in 9.0.');
 
-        $options = $clientAuthentication->authenticate('test-client-id', 'https://provider.example.com/token', ['body' => []]);
+        $options = $construct()->authenticate('test-client-id', 'https://provider.example.com/token', ['body' => []]);
 
         [$header, $payload] = explode('.', $options['body']['client_assertion']);
         $this->assertSame('https://provider.example.com/token', json_decode(self::decodeBase64Url($payload), true)['aud']);
         $this->assertArrayNotHasKey('typ', json_decode(self::decodeBase64Url($header), true));
     }
 
+    public static function provideConstructionsWithoutADiscovery(): iterable
+    {
+        yield 'the argument omitted' => [static fn (): PrivateKeyJwt => new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256')];
+        yield 'null' => [static fn (): PrivateKeyJwt => new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256', 60, null, null)];
+    }
+
+    public function testNamesAnIssuerGivenAsAString()
+    {
+        $clientAuthentication = new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256', 60, null, 'https://provider.example.com/');
+
+        $options = $clientAuthentication->authenticate('test-client-id', 'https://provider.example.com/token', ['body' => []]);
+
+        [$header, $payload] = explode('.', $options['body']['client_assertion']);
+        $this->assertSame('https://provider.example.com/', json_decode(self::decodeBase64Url($payload), true)['aud']);
+        $this->assertSame(PrivateKeyJwt::EXPLICIT_TYPE, json_decode(self::decodeBase64Url($header), true)['typ']);
+    }
+
     public function testIsAClientAuthenticationReportingItsMethod()
     {
-        $clientAuthentication = new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256');
+        $clientAuthentication = new PrivateKeyJwt(new JWK(self::PRIVATE_JWK), 'ES256', 60, null, 'https://provider.example.com/');
 
         $this->assertInstanceOf(ClientAuthenticationInterface::class, $clientAuthentication);
         $this->assertInstanceOf('Symfony\Component\Security\Http\OAuth2\ClientAuthentication\ClientAuthenticationInterface', $clientAuthentication);

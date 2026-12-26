@@ -14,6 +14,8 @@ namespace Symfony\Component\Security\Http\Tests\Authenticator\Oidc;
 use Jose\Component\Core\JWK;
 use PHPUnit\Framework\Attributes\AllowMockObjectsWithoutExpectations;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use PHPUnit\Framework\TestCase;
 use Symfony\Component\Cache\Adapter\ArrayAdapter;
 use Symfony\Component\Clock\MockClock;
@@ -994,9 +996,15 @@ class OidcClientTest extends TestCase
     /**
      * Keyed on the endpoint being called, a revocation would name the revocation URL as its
      * audience, which a provider checking it against its token endpoint refuses.
+     *
+     * No discovery is given to the assertion, which is the deprecated "audience: token_endpoint" option.
      */
+    #[Group('legacy')]
+    #[IgnoreDeprecations]
     public function testTheAssertionOfARequestNamesTheTokenEndpointWhateverIsRequested()
     {
+        $this->expectUserDeprecationMessage('Since symfony/security-oauth 8.3: Not passing an issuer to "Symfony\Component\Security\OAuth\ClientAuthentication\ClientSecretJwt" is deprecated, as RFC 10070 forbids the token endpoint as the audience of a client assertion. The issuer will be required in 9.0.');
+
         $discovery = $this->createDiscovery([
             'token_endpoint' => 'https://provider.example.com/token',
             'revocation_endpoint' => 'https://provider.example.com/revoke',
@@ -1010,7 +1018,6 @@ class OidcClientTest extends TestCase
             }))
             ->willReturn(new MockResponse('', ['http_code' => 200]));
 
-        // no discovery given to the assertion, which is the "audience: token_endpoint" option
         $client = $this->createClient(new ClientSecretJwt('a-client-secret-long-enough-for-hs256', 'HS256', 60, new MockClock()), $discovery);
 
         $client->request('revocation_endpoint', ['token' => 'a-token']);

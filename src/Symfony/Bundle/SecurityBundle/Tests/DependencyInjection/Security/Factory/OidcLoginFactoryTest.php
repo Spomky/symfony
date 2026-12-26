@@ -12,6 +12,8 @@
 namespace Symfony\Bundle\SecurityBundle\Tests\DependencyInjection\Security\Factory;
 
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\Group;
+use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use PHPUnit\Framework\TestCase;
 use Symfony\Bundle\SecurityBundle\DependencyInjection\Security\Factory\OidcLoginFactory;
 use Symfony\Component\Config\Definition\Builder\ArrayNodeDefinition;
@@ -961,13 +963,67 @@ class OidcLoginFactoryTest extends TestCase
         );
     }
 
+    #[DataProvider('provideAssertionMethods')]
+    public function testLeavingTheAudienceOutTriggersNoDeprecation(array $method)
+    {
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => $method,
+        ];
+        $deprecations = [];
+        set_error_handler(static function (int $type, string $message) use (&$deprecations): bool {
+            $deprecations[] = $message;
+
+            return true;
+        }, \E_USER_DEPRECATED);
+
+        try {
+            $this->processConfig($config, new OidcLoginFactory());
+        } finally {
+            restore_error_handler();
+        }
+
+        $this->assertSame([], $deprecations);
+    }
+
     /**
-     * The endpoint stays reachable for a provider that refuses the issuer.
+     * RFC 10070, Section 4 makes the issuer the only audience of a client assertion, so in 9.0 the option goes, whatever its value.
+     */
+    #[DataProvider('provideAssertionMethodsAndAudiences')]
+    #[Group('legacy')]
+    #[IgnoreDeprecations]
+    public function testSettingTheAudienceIsDeprecated(array $method, string $audience)
+    {
+        $method[array_key_first($method)]['audience'] = $audience;
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => $method,
+        ];
+
+        $this->expectUserDeprecationMessage(\sprintf('Since symfony/security-bundle 8.3: Setting the "oidc-login.client_authentication.%s.audience" configuration option is deprecated. In Symfony 9.0, the assertion will always name the issuer the discovery announces, as RFC 10070 forbids the token endpoint.', array_key_first($method)));
+
+        $this->assertSame($audience, $this->processConfig($config, new OidcLoginFactory())['client_authentication'][array_key_first($method)]['audience']);
+    }
+
+    public static function provideAssertionMethodsAndAudiences(): iterable
+    {
+        foreach (self::provideAssertionMethods() as $name => [$method]) {
+            yield $name.' naming the issuer' => [$method, 'issuer'];
+            yield $name.' naming the token endpoint' => [$method, 'token_endpoint'];
+        }
+    }
+
+    /**
+     * The endpoint stays reachable until 9.0 for a provider that refuses the issuer.
      *
      * OIDC Core 1.0, Section 9 let one expect it, so a deployment facing such a provider is not
      * left without a way to authenticate its client.
      */
     #[DataProvider('provideAssertionMethods')]
+    #[Group('legacy')]
+    #[IgnoreDeprecations]
     public function testAnAssertionNamesTheTokenEndpointWhenAskedTo(array $method)
     {
         $method[array_key_first($method)]['audience'] = 'token_endpoint';
@@ -977,6 +1033,8 @@ class OidcLoginFactoryTest extends TestCase
             'client_id' => 'my-client-id',
             'client_authentication' => $method,
         ];
+
+        $this->expectUserDeprecationMessage(\sprintf('Since symfony/security-bundle 8.3: Setting the "oidc-login.client_authentication.%s.audience" configuration option is deprecated. In Symfony 9.0, the assertion will always name the issuer the discovery announces, as RFC 10070 forbids the token endpoint.', array_key_first($method)));
 
         $factory = new OidcLoginFactory();
         $factory->createAuthenticator($container, 'main', $this->processConfig($config, $factory), 'userprovider');
@@ -990,6 +1048,8 @@ class OidcLoginFactoryTest extends TestCase
         yield 'client_secret_jwt' => [['client_secret_jwt' => ['secret' => 'a-client-secret-of-thirty-two-by']]];
     }
 
+    #[Group('legacy')]
+    #[IgnoreDeprecations]
     public function testAnAssertionRefusesAnAudienceThatIsNeitherOfTheTwo()
     {
         $config = [
@@ -998,6 +1058,7 @@ class OidcLoginFactoryTest extends TestCase
             'client_authentication' => ['private_key_jwt' => ['key' => self::SIGNING_KEY, 'audience' => 'https://provider.example.com/other']],
         ];
 
+        $this->expectUserDeprecationMessage('Since symfony/security-bundle 8.3: Setting the "oidc-login.client_authentication.private_key_jwt.audience" configuration option is deprecated. In Symfony 9.0, the assertion will always name the issuer the discovery announces, as RFC 10070 forbids the token endpoint.');
         $this->expectException(InvalidConfigurationException::class);
         $this->expectExceptionMessage('The value "https://provider.example.com/other" is not allowed for path "oidc-login.client_authentication.private_key_jwt.audience". Permissible values: "issuer", "token_endpoint"');
 

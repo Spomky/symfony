@@ -59,8 +59,8 @@ class OAuthClientServicesTest extends TestCase
         yield ['security.oauth2.client_authentication.none', [], $legacyNamespace.'ClientAuthentication\NoClientAuthentication'];
         yield ['security.oauth2.client_authentication.client_secret_basic', ['client-secret'], $legacyNamespace.'ClientAuthentication\ClientSecretBasic'];
         yield ['security.oauth2.client_authentication.client_secret_post', ['client-secret'], $legacyNamespace.'ClientAuthentication\ClientSecretPost'];
-        yield ['security.oauth2.client_authentication.client_secret_jwt', ['a-client-secret-of-thirty-two-by', 'HS256', 60, 4 => null], $legacyNamespace.'ClientAuthentication\ClientSecretJwt'];
-        yield ['security.oauth2.client_authentication.private_key_jwt', [(new ChildDefinition('security.oauth2.client_authentication.private_key_jwt.signing_key'))->replaceArgument(0, self::SIGNING_KEY), 'ES256', 60, 4 => null], $legacyNamespace.'ClientAuthentication\PrivateKeyJwt'];
+        yield ['security.oauth2.client_authentication.client_secret_jwt', ['a-client-secret-of-thirty-two-by', 'HS256', 60, 4 => 'https://provider.example.com'], $legacyNamespace.'ClientAuthentication\ClientSecretJwt'];
+        yield ['security.oauth2.client_authentication.private_key_jwt', [(new ChildDefinition('security.oauth2.client_authentication.private_key_jwt.signing_key'))->replaceArgument(0, self::SIGNING_KEY), 'ES256', 60, 4 => 'https://provider.example.com'], $legacyNamespace.'ClientAuthentication\PrivateKeyJwt'];
         yield ['security.oauth2.client_authentication.tls_client_auth', [], $legacyNamespace.'ClientAuthentication\TlsClientAuth'];
         yield ['security.oauth2.client_authentication.self_signed_tls_client_auth', [], $legacyNamespace.'ClientAuthentication\SelfSignedTlsClientAuth'];
         yield ['security.oauth2.dpop.proof_factory', [(new ChildDefinition('security.oauth2.dpop.signing_key'))->replaceArgument(0, self::SIGNING_KEY), 'ES256'], $legacyNamespace.'Dpop\DpopProofFactory'];

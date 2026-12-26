@@ -1,6 +1,11 @@
 CHANGELOG
 =========
 
+8.3
+---
+
+ * Deprecate the `audience` option of the `client_secret_jwt` and `private_key_jwt` client authentications of `oidc_login`, as RFC 10070 makes the issuer the only audience of a client assertion
+
 8.2
 ---
 

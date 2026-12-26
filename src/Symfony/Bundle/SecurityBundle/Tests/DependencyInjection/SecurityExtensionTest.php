@@ -28,6 +28,7 @@ use Symfony\Bundle\SecurityBundle\SecurityBundle;
 use Symfony\Bundle\SecurityBundle\Tests\DependencyInjection\Fixtures\UserProviderFactory\CustomProviderFactory;
 use Symfony\Bundle\SecurityBundle\Tests\DependencyInjection\Fixtures\UserProviderFactory\DummyProviderFactory;
 use Symfony\Component\Cache\Adapter\ArrayAdapter;
+use Symfony\Component\Clock\MockClock;
 use Symfony\Component\Config\Definition\Builder\NodeDefinition;
 use Symfony\Component\Config\Definition\Exception\InvalidConfigurationException;
 use Symfony\Component\DependencyInjection\Argument\IteratorArgument;
@@ -3027,6 +3028,52 @@ class SecurityExtensionTest extends TestCase
         $signingKey = $clientAuthentication->getArgument(0);
         $this->assertSame([JWK::class, 'createFromJson'], $signingKey->getFactory());
         $this->assertSame(self::OIDC_SIGNING_KEY, $signingKey->getArgument(0));
+    }
+
+    /**
+     * Left out, the audience of an assertion is the issuer the discovery announces, the only value RFC 10070 allows.
+     */
+    #[DataProvider('provideOidcLoginAssertionMethods')]
+    public function testOidcLoginAssertionNamesTheIssuerTheDiscoveryAnnouncesByDefault(array $clientAuthentication)
+    {
+        $container = $this->getRawContainer();
+        $container->loadFromExtension('security', [
+            'providers' => ['oidc' => ['oidc' => null]],
+            'firewalls' => [
+                'main' => [
+                    'oidc_login' => [
+                        'provider_uri' => 'https://provider.example.com',
+                        'client_id' => 'my-client-id',
+                        'client_authentication' => $clientAuthentication,
+                    ],
+                ],
+            ],
+        ]);
+        $container->compile();
+
+        $services = new ContainerBuilder();
+        $services->setDefinition('client_authentication', $container->getDefinition('security.authenticator.oidc_login.client_authentication.main'))->setPublic(true);
+        $services->register('clock', MockClock::class);
+        $services->register('security.authenticator.oidc_login.discovery.main', OidcDiscovery::class)->setSynthetic(true);
+        $services->compile();
+        $services->set('security.authenticator.oidc_login.discovery.main', new OidcDiscovery(
+            new MockHttpClient(new JsonMockResponse(['issuer' => 'https://provider.example.com/'])),
+            new ArrayAdapter(),
+            'https://provider.example.com/.well-known/openid-configuration',
+            'https://provider.example.com',
+        ));
+
+        $assertion = $services->get('client_authentication')->authenticate('my-client-id', 'https://provider.example.com/token', ['body' => []])['body']['client_assertion'];
+        [$header, $payload] = array_map(static fn (string $part): array => json_decode(base64_decode(strtr($part, '-_', '+/')), true, 512, \JSON_THROW_ON_ERROR), \array_slice(explode('.', $assertion), 0, 2));
+
+        $this->assertSame('https://provider.example.com/', $payload['aud']);
+        $this->assertSame('client-authentication+jwt', $header['typ']);
+    }
+
+    public static function provideOidcLoginAssertionMethods(): iterable
+    {
+        yield 'private_key_jwt' => [['private_key_jwt' => ['key' => self::OIDC_SIGNING_KEY, 'algorithm' => 'ES256']]];
+        yield 'client_secret_jwt' => [['client_secret_jwt' => 'a-client-secret-of-thirty-two-by']];
     }
 
     public function testOidcLoginBuildsTheClientSecretJwtClientAuthentication()
