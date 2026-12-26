@@ -23,6 +23,7 @@ use Symfony\Component\Cache\Adapter\FilesystemAdapter;
 use Symfony\Component\Cache\CacheItem;
 use Symfony\Component\Cache\Marshaller\SodiumMarshaller;
 use Symfony\Component\Clock\MockClock;
+use Symfony\Component\HttpClient\Exception\TransportException as HttpClientTransportException;
 use Symfony\Component\HttpClient\MockHttpClient;
 use Symfony\Component\HttpClient\Response\JsonMockResponse;
 use Symfony\Component\HttpClient\Response\MockResponse;
@@ -119,11 +120,12 @@ class TokenProviderTest extends TestCase
         $this->assertSame(1, $this->requests);
     }
 
-    public function testRequestsATokenWhenThePoolHoldsSomethingElse()
+    #[DataProvider('provideValuesThatAreNotAKeptToken')]
+    public function testRequestsATokenWhenThePoolHoldsSomethingElse(mixed $value)
     {
         $item = $this->createStub(CacheItemInterface::class);
         $item->method('isHit')->willReturn(true);
-        $item->method('get')->willReturn('not a token');
+        $item->method('get')->willReturn($value);
         $item->method('set')->willReturnSelf();
         $item->method('expiresAfter')->willReturnSelf();
         $pool = $this->createStub(CacheItemPoolInterface::class);
@@ -134,19 +136,30 @@ class TokenProviderTest extends TestCase
         $this->assertSame(1, $this->requests);
     }
 
-    #[DataProvider('provideMargins')]
-    public function testKeepsATokenUntilItsExpirationMinusTheMargin(int $margin, int $kept)
+    public static function provideValuesThatAreNotAKeptToken(): iterable
     {
-        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1')), new ClientCredentialsGrant(), $this->createPoolExpectingLifetime($kept), null, $margin, $this->clock);
+        yield 'a string' => ['not a token'];
+        yield 'a token alone' => [new AccessToken('access-0', 'Bearer')];
+        yield 'a token without its refresh window' => [[new AccessToken('access-0', 'Bearer')]];
+        yield 'a token without the time it leaves the pool' => [[new AccessToken('access-0', 'Bearer'), 1798109232]];
+        yield 'a refresh window that is not a timestamp' => [[new AccessToken('access-0', 'Bearer'), '1798109232', 1798109940]];
+        yield 'a time it leaves the pool that is not a timestamp' => [[new AccessToken('access-0', 'Bearer'), 1798109232, '1798109940']];
+        yield 'a string in place of the token' => [['access-0', 1798109232, 1798109940]];
+    }
+
+    #[DataProvider('provideMargins')]
+    public function testKeepsATokenUntilItsExpirationMinusTheMargin(int $margin, int $kept, int $window)
+    {
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1')), new ClientCredentialsGrant(), $this->createPoolExpectingLifetime($kept, $window), null, $margin, $this->clock);
 
         $this->assertSame('access-1', $provider->getAccessToken()->getToken());
     }
 
     public static function provideMargins(): iterable
     {
-        yield 'a minute' => [60, 3540];
-        yield 'five minutes' => [300, 3300];
-        yield 'none' => [0, 3600];
+        yield 'a minute' => [60, 3540, 2832];
+        yield 'five minutes' => [300, 3300, 2640];
+        yield 'none' => [0, 3600, 2880];
     }
 
     public function testTheMarginIsAMinuteByDefault()
@@ -193,7 +206,7 @@ class TokenProviderTest extends TestCase
 
     public function testKeepsATokenWithoutExpirationForTheDefaultLifetimeMinusTheMargin()
     {
-        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', null)), new ClientCredentialsGrant(), $this->createPoolExpectingLifetime(240), null, 60, $this->clock, 300);
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', null)), new ClientCredentialsGrant(), $this->createPoolExpectingLifetime(240, 192), null, 60, $this->clock, 300);
 
         $token = $provider->getAccessToken();
 
@@ -217,17 +230,17 @@ class TokenProviderTest extends TestCase
     }
 
     #[DataProvider('provideExpirationsAndDefaultLifetimes')]
-    public function testTheExpirationOfATokenWinsOverTheDefaultLifetime(int $expiresIn, int $defaultLifetime, int $kept)
+    public function testTheExpirationOfATokenWinsOverTheDefaultLifetime(int $expiresIn, int $defaultLifetime, int $kept, int $window)
     {
-        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', $expiresIn)), new ClientCredentialsGrant(), $this->createPoolExpectingLifetime($kept), null, 60, $this->clock, $defaultLifetime);
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', $expiresIn)), new ClientCredentialsGrant(), $this->createPoolExpectingLifetime($kept, $window), null, 60, $this->clock, $defaultLifetime);
 
         $this->assertSame('access-1', $provider->getAccessToken()->getToken());
     }
 
     public static function provideExpirationsAndDefaultLifetimes(): iterable
     {
-        yield 'a shorter default lifetime' => [3600, 300, 3540];
-        yield 'a longer default lifetime' => [100, 3600, 40];
+        yield 'a shorter default lifetime' => [3600, 300, 3540, 2832];
+        yield 'a longer default lifetime' => [100, 3600, 40, 32];
     }
 
     #[DataProvider('provideGrants')]
@@ -435,6 +448,7 @@ class TokenProviderTest extends TestCase
             $this->assertSame('invalid_client', $e->getError());
         }
         $this->assertSame([], self::getKeptTokens($pool));
+        $this->assertSame([], self::getBackoffs($pool));
 
         $start = microtime(true);
         $this->assertSame('access-1', $provider->getAccessToken()->getToken());
@@ -464,6 +478,408 @@ class TokenProviderTest extends TestCase
         $this->assertSame('access-1', $provider->getAccessToken()->getToken());
     }
 
+    public function testReturnsTheKeptTokenBeforeItsRefreshWindowWithoutTakingTheLock()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $lockFactory = $this->createMock(LockFactory::class);
+        $lockFactory->expects($this->never())->method('createLock');
+        $provider = new TokenProvider($this->createEndpoint(), new ClientCredentialsGrant(), $pool, $lockFactory, 60, $this->clock);
+
+        $this->clock->sleep(2831);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(1, $this->requests);
+    }
+
+    public function testRequestsANewTokenInTheRefreshWindowUnderAFreeLockAndKeepsIt()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->once())->method('acquire')->with(false)->willReturn(true);
+        $lock->expects($this->once())->method('release');
+        $lockFactory = $this->createMock(LockFactory::class);
+        $lockFactory->expects($this->once())
+            ->method('createLock')
+            ->with($this->matchesRegularExpression('/^oauth_token_lock\.[0-9a-f]{64}$/'), 30.0, false)
+            ->willReturn($lock);
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-2')), new ClientCredentialsGrant(), $pool, $lockFactory, 60, $this->clock);
+
+        $this->clock->sleep(2832);
+        $start = microtime(true);
+
+        $this->assertSame('access-2', $provider->getAccessToken()->getToken());
+        $this->assertSame(0.0, microtime(true) - $start);
+        $this->assertSame(2, $this->requests);
+
+        [$kept, $refreshAt, $removeAt] = self::getKeptToken($pool);
+        $this->assertSame('access-2', $kept->getToken());
+        $this->assertEquals(new \DateTimeImmutable('2026-12-24 11:47:12 UTC'), $kept->getExpiresAt());
+        $this->assertSame(self::timestamp('11:34:24'), $refreshAt);
+        $this->assertSame(self::timestamp('11:46:12'), $removeAt);
+
+        $this->assertSame('access-2', $provider->getAccessToken()->getToken());
+        $this->assertSame(2, $this->requests);
+    }
+
+    public function testReturnsTheKeptTokenInItsRefreshWindowAtOnceWhileTheLockIsHeldElsewhere()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->once())->method('acquire')->with(false)->willReturn(false);
+        $lock->expects($this->never())->method('release');
+        $provider = new TokenProvider($this->createEndpoint(), new ClientCredentialsGrant(), $pool, $this->createLockFactory($lock), 60, $this->clock);
+
+        $this->clock->sleep(2832);
+        $start = microtime(true);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(0.0, microtime(true) - $start);
+        $this->assertSame(1, $this->requests);
+    }
+
+    public function testReturnsTheTokenAnotherInstanceRenewedOnceItHoldsTheLock()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $other = new TokenProvider($this->createEndpoint(self::tokenResponse('access-2')), new ClientCredentialsGrant(), $pool, new LockFactory(new InMemoryStore()), 60, $this->clock);
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->once())->method('acquire')->with(false)->willReturnCallback(static function () use ($other): bool {
+            $other->getAccessToken();
+
+            return true;
+        });
+        $lock->expects($this->once())->method('release');
+        $provider = new TokenProvider($this->createEndpoint(), new ClientCredentialsGrant(), $pool, $this->createLockFactory($lock), 60, $this->clock);
+
+        $this->clock->sleep(2832);
+
+        $this->assertSame('access-2', $provider->getAccessToken()->getToken());
+        $this->assertSame(2, $this->requests);
+    }
+
+    #[DataProvider('provideFailedRequests')]
+    public function testAFailedRequestInTheRefreshWindowReturnsTheKeptTokenLeavesItInPlaceAndBacksOff(MockResponse $response)
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $kept = self::getKeptToken($pool);
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->once())->method('acquire')->with(false)->willReturn(true);
+        $lock->expects($this->once())->method('release');
+        $provider = new TokenProvider($this->createEndpoint($response), new ClientCredentialsGrant(), $pool, $this->createLockFactory($lock), 60, $this->clock);
+
+        $this->clock->sleep(2832);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(2, $this->requests);
+        $this->assertEquals($kept, self::getKeptToken($pool));
+        $this->assertSame(['oauth_token_backoff.'.substr(array_key_first(self::getKeptTokens($pool)), \strlen('oauth_token.'))], array_keys(self::getBackoffs($pool)));
+        $this->assertSame([self::timestamp('10:47:12'), self::timestamp('10:59:00'), self::timestamp('10:53:06')], self::getBackoff($pool));
+    }
+
+    public static function provideFailedRequests(): iterable
+    {
+        yield 'an error of the token endpoint' => [new JsonMockResponse(['error' => 'invalid_client'], ['http_code' => 401])];
+        yield 'a status code naming no error' => [new JsonMockResponse([], ['http_code' => 503])];
+        yield 'a response the token endpoint refuses' => [new JsonMockResponse(['token_type' => 'Bearer'])];
+        yield 'a transport error' => [new MockResponse('', ['error' => 'Connection refused.'])];
+    }
+
+    public function testAFailedRequestInTheRefreshWindowIsThrownOnceAnotherInstanceForgotTheToken()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $other = new TokenProvider($this->createEndpoint(), new ClientCredentialsGrant(), $pool, null, 60, $this->clock);
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->once())->method('acquire')->with(false)->willReturnCallback(static function () use ($other): bool {
+            $other->invalidate(new AccessToken('access-1', 'Bearer'));
+
+            return true;
+        });
+        $lock->expects($this->once())->method('release');
+        $provider = new TokenProvider($this->createEndpoint(new JsonMockResponse(['error' => 'invalid_client'], ['http_code' => 401])), new ClientCredentialsGrant(), $pool, $this->createLockFactory($lock), 60, $this->clock);
+
+        $this->clock->sleep(2832);
+
+        try {
+            $provider->getAccessToken();
+            $this->fail('The token request should have failed.');
+        } catch (TokenRequestException $e) {
+            $this->assertSame('invalid_client', $e->getError());
+        }
+
+        $this->assertSame([], self::getKeptTokens($pool));
+        $this->assertSame([], self::getBackoffs($pool));
+    }
+
+    public function testAProgrammingErrorInTheRefreshWindowIsThrownAndReleasesTheLock()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->once())->method('acquire')->with(false)->willReturn(true);
+        $lock->expects($this->once())->method('release');
+        $endpoint = new TokenEndpoint(new MockHttpClient(static fn (): never => throw new \LogicException('The HTTP client is misconfigured.')), self::TOKEN_ENDPOINT, 'client-id', new ClientSecretPost('client-secret'), null, [], $this->clock);
+        $provider = new TokenProvider($endpoint, new ClientCredentialsGrant(), $pool, $this->createLockFactory($lock), 60, $this->clock);
+
+        $this->clock->sleep(2832);
+
+        try {
+            $provider->getAccessToken();
+            $this->fail('The programming error should have been thrown.');
+        } catch (\LogicException $e) {
+            $this->assertSame('The HTTP client is misconfigured.', $e->getMessage());
+        }
+
+        $this->assertSame('access-1', self::getKeptToken($pool)[0]->getToken());
+        $this->assertSame([], self::getBackoffs($pool));
+    }
+
+    public function testALockStoreThatFailsInTheRefreshWindowReturnsTheKeptToken()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->once())->method('acquire')->with(false)->willThrowException(new LockAcquiringException('The lock store is down.'));
+        $lock->expects($this->never())->method('release');
+        $provider = new TokenProvider($this->createEndpoint(), new ClientCredentialsGrant(), $pool, $this->createLockFactory($lock), 60, $this->clock);
+
+        $this->clock->sleep(2832);
+        $start = microtime(true);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(0.0, microtime(true) - $start);
+        $this->assertSame(1, $this->requests);
+        $this->assertSame([], self::getBackoffs($pool));
+    }
+
+    public function testDoesNotTryAgainNorTakeTheLockWhileBackingOff()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->once())->method('acquire')->with(false)->willReturn(true);
+        $lock->expects($this->once())->method('release');
+        $lockFactory = $this->createMock(LockFactory::class);
+        $lockFactory->expects($this->once())->method('createLock')->willReturn($lock);
+        $provider = new TokenProvider($this->createEndpoint(new JsonMockResponse([], ['http_code' => 503])), new ClientCredentialsGrant(), $pool, $lockFactory, 60, $this->clock);
+
+        $this->clock->sleep(2832);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+
+        $this->clock->sleep(353);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(2, $this->requests);
+    }
+
+    public function testTriesAgainOnceTheBackoffIsOverAndHalvesWhatIsLeftAfterASecondFailure()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $provider = new TokenProvider($this->createEndpoint(new JsonMockResponse([], ['http_code' => 503]), new JsonMockResponse([], ['http_code' => 503]), self::tokenResponse('access-2')), new ClientCredentialsGrant(), $pool, new LockFactory(new InMemoryStore()), 60, $this->clock);
+
+        $this->clock->sleep(2832);
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->clock->sleep(353);
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(2, $this->requests);
+
+        $this->clock->sleep(1);
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(3, $this->requests);
+        $this->assertSame([self::timestamp('10:47:12'), self::timestamp('10:59:00'), self::timestamp('10:56:03')], self::getBackoff($pool));
+
+        $this->clock->sleep(176);
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(3, $this->requests);
+
+        $this->clock->sleep(1);
+        $this->assertSame('access-2', $provider->getAccessToken()->getToken());
+        $this->assertSame(4, $this->requests);
+    }
+
+    public function testBacksOffASecondAtLeastWhenTheTokenIsAboutToLeaveThePool()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $provider = new TokenProvider($this->createEndpoint(new JsonMockResponse([], ['http_code' => 503]), new JsonMockResponse([], ['http_code' => 503])), new ClientCredentialsGrant(), $pool, new LockFactory(new InMemoryStore()), 60, $this->clock);
+
+        $this->clock->sleep(3539);
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame([self::timestamp('10:47:12'), self::timestamp('10:59:00'), self::timestamp('10:59:00')], self::getBackoff($pool));
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(2, $this->requests);
+
+        $this->clock->sleep(1);
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(3, $this->requests);
+        $this->assertSame([self::timestamp('10:47:12'), self::timestamp('10:59:00'), self::timestamp('10:59:01')], self::getBackoff($pool));
+    }
+
+    public function testTheBackoffLeavesThePoolWhenTheTokenDoes()
+    {
+        $now = $this->clock->now()->getTimestamp();
+        $kept = $this->createStub(CacheItemInterface::class);
+        $kept->method('isHit')->willReturn(true);
+        $kept->method('get')->willReturn([new AccessToken('access-1', 'Bearer'), $now, $now + 708]);
+        $backoff = $this->createMock(CacheItemInterface::class);
+        $backoff->method('isHit')->willReturn(false);
+        $backoff->expects($this->once())->method('set')->with([$now, $now + 708, $now + 354])->willReturnSelf();
+        $backoff->expects($this->once())->method('expiresAfter')->with(708)->willReturnSelf();
+        $pool = $this->createMock(CacheItemPoolInterface::class);
+        $pool->method('getItem')->willReturnCallback(static fn (string $key): CacheItemInterface => str_starts_with($key, 'oauth_token_backoff.') ? $backoff : $kept);
+        $pool->expects($this->once())->method('save')->with($backoff)->willReturn(true);
+        $provider = new TokenProvider($this->createEndpoint(new JsonMockResponse([], ['http_code' => 503])), new ClientCredentialsGrant(), $pool, new LockFactory(new InMemoryStore()), 60, $this->clock);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+    }
+
+    public function testProvidersOnTheSamePoolShareTheBackoff()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $first = new TokenProvider($this->createEndpoint(new JsonMockResponse([], ['http_code' => 503])), new ClientCredentialsGrant(), $pool, new LockFactory(new InMemoryStore()), 60, $this->clock);
+        $lockFactory = $this->createMock(LockFactory::class);
+        $lockFactory->expects($this->never())->method('createLock');
+        $second = new TokenProvider($this->createEndpoint(), new ClientCredentialsGrant(), $pool, $lockFactory, 60, $this->clock);
+
+        $this->clock->sleep(2832);
+
+        $this->assertSame('access-1', $first->getAccessToken()->getToken());
+        $this->assertSame('access-1', $second->getAccessToken()->getToken());
+
+        $this->clock->sleep(353);
+
+        $this->assertSame('access-1', $second->getAccessToken()->getToken());
+        $this->assertSame(2, $this->requests);
+    }
+
+    #[DataProvider('provideInstancesKeepingANewToken')]
+    public function testABackoffLeftInThePoolDoesNotHoldBackANewToken(bool $byAnotherInstance)
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $lockFactory = new LockFactory(new InMemoryStore());
+        $failure = new JsonMockResponse([], ['http_code' => 503]);
+        $newToken = self::tokenResponse('access-2', 120);
+        $endpoint = $byAnotherInstance ? $this->createEndpoint($failure, self::tokenResponse('access-3')) : $this->createEndpoint($failure, $newToken, self::tokenResponse('access-3'));
+        $provider = new TokenProvider($endpoint, new ClientCredentialsGrant(), $pool, $lockFactory, 60, $this->clock);
+        $other = $byAnotherInstance ? new TokenProvider($this->createEndpoint($newToken), new ClientCredentialsGrant(), $pool, $lockFactory, 60, $this->clock) : $provider;
+
+        $this->clock->sleep(2832);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+
+        $other->invalidate(new AccessToken('access-1', 'Bearer'));
+
+        $this->assertSame('access-2', $other->getAccessToken()->getToken());
+
+        $this->clock->sleep(48);
+
+        $this->assertSame('access-3', $provider->getAccessToken()->getToken());
+        $this->assertSame(4, $this->requests);
+    }
+
+    public static function provideInstancesKeepingANewToken(): iterable
+    {
+        yield 'this instance' => [false];
+        yield 'another instance' => [true];
+    }
+
+    public function testAFailedRequestInTheRefreshWindowDoesNotUndoAnInvalidationMadeMeanwhile()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $other = new TokenProvider($this->createEndpoint(), new ClientCredentialsGrant(), $pool, null, 60, $this->clock);
+        $responses = [new JsonMockResponse([], ['http_code' => 503]), self::tokenResponse('access-2')];
+        $httpClient = new MockHttpClient(function () use ($other, &$responses): MockResponse {
+            ++$this->requests;
+            $other->invalidate(new AccessToken('access-1', 'Bearer'));
+
+            return array_shift($responses);
+        });
+        $provider = new TokenProvider(new TokenEndpoint($httpClient, self::TOKEN_ENDPOINT, 'client-id', new ClientSecretPost('client-secret'), null, [], $this->clock), new ClientCredentialsGrant(), $pool, new LockFactory(new InMemoryStore()), 60, $this->clock);
+
+        $this->clock->sleep(2832);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame([], self::getKeptTokens($pool));
+        $this->assertSame('access-2', $provider->getAccessToken()->getToken());
+        $this->assertSame(3, $this->requests);
+    }
+
+    public function testALockThatCannotBeReleasedInTheRefreshWindowDoesNotPreventRenewingTheToken()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->once())->method('acquire')->with(false)->willReturn(true);
+        $lock->expects($this->once())->method('release')->willThrowException(new LockReleasingException('The lock store is down.'));
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-2')), new ClientCredentialsGrant(), $pool, $this->createLockFactory($lock), 60, $this->clock);
+
+        $this->clock->sleep(2832);
+
+        $this->assertSame('access-2', $provider->getAccessToken()->getToken());
+        $this->assertSame('access-2', self::getKeptToken($pool)[0]->getToken());
+    }
+
+    public function testDoesNotRenewATokenEarlyWithoutALockFactory()
+    {
+        $pool = $this->createPool();
+        $this->keepToken($pool, 'access-1');
+        $provider = new TokenProvider($this->createEndpoint(), new ClientCredentialsGrant(), $pool, null, 60, $this->clock);
+
+        $this->clock->sleep(3539);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(1, $this->requests);
+    }
+
+    public function testATokenKeptForTheDefaultLifetimeHasARefreshWindowToo()
+    {
+        $pool = $this->createPool();
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', null), self::tokenResponse('access-2', null)), new ClientCredentialsGrant(), $pool, new LockFactory(new InMemoryStore()), 60, $this->clock, 300);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+
+        $this->clock->sleep(191);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame(1, $this->requests);
+
+        $this->clock->sleep(1);
+
+        $this->assertSame('access-2', $provider->getAccessToken()->getToken());
+        $this->assertSame(2, $this->requests);
+        $this->assertSame('access-2', self::getKeptToken($pool)[0]->getToken());
+    }
+
+    public function testProvidersOnTheSamePoolRenewATokenWhenTheOneThatKeptItSaid()
+    {
+        $pool = $this->createPool();
+        $lockFactory = new LockFactory(new InMemoryStore());
+        $first = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1')), new ClientCredentialsGrant(), $pool, $lockFactory, 60, $this->clock);
+        $second = new TokenProvider($this->createEndpoint(self::tokenResponse('access-2')), new ClientCredentialsGrant(), $pool, $lockFactory, 300, $this->clock);
+
+        $this->assertSame('access-1', $first->getAccessToken()->getToken());
+
+        $this->clock->sleep(2831);
+
+        $this->assertSame('access-1', $second->getAccessToken()->getToken());
+        $this->assertSame(1, $this->requests);
+
+        $this->clock->sleep(1);
+
+        $this->assertSame('access-2', $second->getAccessToken()->getToken());
+        $this->assertSame('access-2', $first->getAccessToken()->getToken());
+        $this->assertSame(2, $this->requests);
+    }
+
     public function testInvalidateForgetsTheTokenItIsGiven()
     {
         $pool = $this->createPool();
@@ -489,6 +905,23 @@ class TokenProviderTest extends TestCase
 
         $this->assertSame('access-2', $first->getAccessToken()->getToken());
         $this->assertSame(2, $this->requests);
+    }
+
+    public function testInvalidateForgetsARenewedTokenAndLeavesItInPlaceOfTheOneItReplaced()
+    {
+        $pool = $this->createPool();
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1'), self::tokenResponse('access-2')), new ClientCredentialsGrant(), $pool, new LockFactory(new InMemoryStore()), 60, $this->clock);
+        $replaced = $provider->getAccessToken();
+
+        $this->clock->sleep(2832);
+        $renewed = $provider->getAccessToken();
+        $provider->invalidate($replaced);
+
+        $this->assertSame('access-2', self::getKeptToken($pool)[0]->getToken());
+
+        $provider->invalidate($renewed);
+
+        $this->assertSame([], self::getKeptTokens($pool));
     }
 
     public function testInvalidateDoesNothingWhenThePoolHoldsNoToken()
@@ -686,6 +1119,55 @@ class TokenProviderTest extends TestCase
         $this->assertSame([], $store->saved);
     }
 
+    #[DataProvider('provideRenewalsIssuingARefreshToken')]
+    public function testARenewalInTheRefreshWindowSavesTheRefreshTokenTheServerIssues(MockResponse $response, string $accessToken)
+    {
+        $store = new RefreshTokenStore('user-42', 'refresh-1');
+        $provider = $this->createRefreshingProvider($store, $this->createPool(), true, self::tokenResponse('access-1', 3600, 'refresh-2'), $response);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+
+        $this->clock->sleep(2832);
+
+        $this->assertSame($accessToken, $provider->getAccessToken()->getToken());
+        $this->assertSame(['refresh-1', 'refresh-2'], array_column($this->bodies, 'refresh_token'));
+        $this->assertSame(['refresh-2', 'refresh-3'], $store->saved);
+    }
+
+    public static function provideRenewalsIssuingARefreshToken(): iterable
+    {
+        yield 'accepted' => [self::tokenResponse('access-2', 3600, 'refresh-3'), 'access-2'];
+        yield 'refused' => [new JsonMockResponse(['access_token' => 'access-2', 'token_type' => 'DPoP', 'refresh_token' => 'refresh-3']), 'access-1'];
+    }
+
+    /**
+     * TokenEndpoint wraps the errors of its HTTP client, so an HTTP client error in the refresh window can only come from the store, which loses the new refresh token.
+     */
+    public function testAnHttpClientErrorOfTheRefreshTokenStoreInTheRefreshWindowIsThrown()
+    {
+        $store = $this->createStub(RefreshTokenStoreInterface::class);
+        $store->method('getKey')->willReturn('user-42');
+        $store->method('getRefreshToken')->willReturn('refresh-1');
+        $store->method('saveRefreshToken')->willThrowException(new HttpClientTransportException('The store is unreachable.'));
+        $pool = $this->createPool();
+        $provider = $this->createRefreshingProvider($store, $pool, true, self::tokenResponse('access-1'), self::tokenResponse('access-2', 3600, 'refresh-2'));
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+
+        $this->clock->sleep(2832);
+
+        try {
+            $provider->getAccessToken();
+            $this->fail(\sprintf('Expected a "%s" to be thrown.', HttpClientTransportException::class));
+        } catch (HttpClientTransportException $e) {
+            $this->assertSame('The store is unreachable.', $e->getMessage());
+        }
+
+        $this->assertSame('access-1', self::getKeptToken($pool)[0]->getToken());
+        $this->assertSame(2, $this->requests);
+        $this->assertSame([], self::getBackoffs($pool));
+    }
+
     #[DataProvider('provideGrantsIssuedARefreshTokenAndLocks')]
     public function testNeitherKeepsNorReturnsARefreshToken(\Closure $grant, bool $withLock)
     {
@@ -694,7 +1176,7 @@ class TokenProviderTest extends TestCase
         $expected = new AccessToken('access-1', 'Bearer', new \DateTimeImmutable('2026-12-24 11:00:00 UTC'), ['read'], null, ['id_token' => 'id-1']);
 
         $this->assertEquals($expected, $provider->getAccessToken());
-        $this->assertEquals($expected, $pool->getItem(array_key_first(self::getKeptTokens($pool)))->get());
+        $this->assertEquals([$expected, self::timestamp('10:47:12'), self::timestamp('10:59:00')], self::getKeptToken($pool));
         $this->assertEquals($expected, $provider->getAccessToken());
         $this->assertSame(1, $this->requests);
     }
@@ -861,17 +1343,24 @@ class TokenProviderTest extends TestCase
         return $pool;
     }
 
-    private function createPoolExpectingLifetime(int $lifetime): CacheItemPoolInterface
+    private function createPoolExpectingLifetime(int $lifetime, int $window): CacheItemPoolInterface
     {
+        $refreshAt = $this->clock->now()->getTimestamp() + $window;
         $item = $this->createMock(CacheItemInterface::class);
         $item->method('isHit')->willReturn(false);
-        $item->expects($this->once())->method('set')->willReturnSelf();
+        $removeAt = $this->clock->now()->getTimestamp() + $lifetime;
+        $item->expects($this->once())->method('set')->with($this->callback(static fn (mixed $value): bool => \is_array($value) && $value[0] instanceof AccessToken && $refreshAt === $value[1] && $removeAt === $value[2]))->willReturnSelf();
         $item->expects($this->once())->method('expiresAfter')->with($lifetime)->willReturnSelf();
         $pool = $this->createMock(CacheItemPoolInterface::class);
         $pool->method('getItem')->willReturn($item);
         $pool->expects($this->once())->method('save')->with($item)->willReturn(true);
 
         return $pool;
+    }
+
+    private function keepToken(ArrayAdapter $pool, string $accessToken): void
+    {
+        (new TokenProvider($this->createEndpoint(self::tokenResponse($accessToken)), new ClientCredentialsGrant(), $pool, null, 60, $this->clock))->getAccessToken();
     }
 
     private function createLockFactory(SharedLockInterface $lock): LockFactory
@@ -897,7 +1386,44 @@ class TokenProviderTest extends TestCase
 
     private static function getKeptTokens(ArrayAdapter $pool): array
     {
-        return array_filter($pool->getValues(), static fn (mixed $value): bool => null !== $value);
+        return self::getEntries($pool, 'oauth_token.');
+    }
+
+    private static function getBackoffs(ArrayAdapter $pool): array
+    {
+        return self::getEntries($pool, 'oauth_token_backoff.');
+    }
+
+    private static function getEntries(ArrayAdapter $pool, string $prefix): array
+    {
+        return array_filter($pool->getValues(), static fn (mixed $value, string $key): bool => null !== $value && str_starts_with($key, $prefix), \ARRAY_FILTER_USE_BOTH);
+    }
+
+    /**
+     * @return array{int, int, int}
+     */
+    private static function getBackoff(ArrayAdapter $pool): array
+    {
+        $keys = array_keys(self::getBackoffs($pool));
+        self::assertCount(1, $keys);
+
+        return $pool->getItem($keys[0])->get();
+    }
+
+    private static function timestamp(string $time): int
+    {
+        return (new \DateTimeImmutable('2026-12-24 '.$time.' UTC'))->getTimestamp();
+    }
+
+    /**
+     * @return array{AccessToken, int, int}
+     */
+    private static function getKeptToken(ArrayAdapter $pool): array
+    {
+        $keys = array_keys(self::getKeptTokens($pool));
+        self::assertCount(1, $keys);
+
+        return $pool->getItem($keys[0])->get();
     }
 
     private static function tokenResponse(string $accessToken, ?int $expiresIn = 3600, ?string $refreshToken = null): JsonMockResponse
