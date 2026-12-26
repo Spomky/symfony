@@ -42,10 +42,12 @@ class ClientAuthenticationFactoryTest extends TestCase
 
     private const TOKEN_ENDPOINT = 'https://auth.example.com/token';
 
+    private const ISSUER = 'https://auth.example.com';
+
     #[DataProvider('provideMethods')]
     public function testCreatesEachMethod(string $name, array $options, string $class)
     {
-        $clientAuthentication = (new ClientAuthenticationFactory())->create($name, $options);
+        $clientAuthentication = (new ClientAuthenticationFactory())->create($name, $options, self::ISSUER);
 
         $this->assertInstanceOf($class, $clientAuthentication);
         $this->assertSame($name, $clientAuthentication->getMethod());
@@ -56,8 +58,8 @@ class ClientAuthenticationFactoryTest extends TestCase
         yield 'client_secret_basic' => ['client_secret_basic', ['secret' => 'secret'], ClientSecretBasic::class];
         yield 'client_secret_post' => ['client_secret_post', ['secret' => 'secret'], ClientSecretPost::class];
         yield 'none' => ['none', [], NoClientAuthentication::class];
-        yield 'client_secret_jwt' => ['client_secret_jwt', ['secret' => self::SECRET, 'algorithm' => 'HS256', 'lifetime' => 60, 'audience' => null], ClientSecretJwt::class];
-        yield 'private_key_jwt' => ['private_key_jwt', ['key' => json_encode(self::JWK), 'algorithm' => 'ES256', 'lifetime' => 60, 'audience' => null], PrivateKeyJwt::class];
+        yield 'client_secret_jwt' => ['client_secret_jwt', ['secret' => self::SECRET, 'algorithm' => 'HS256', 'lifetime' => 60], ClientSecretJwt::class];
+        yield 'private_key_jwt' => ['private_key_jwt', ['key' => json_encode(self::JWK), 'algorithm' => 'ES256', 'lifetime' => 60], PrivateKeyJwt::class];
         yield 'tls_client_auth' => ['tls_client_auth', [], TlsClientAuth::class];
         yield 'self_signed_tls_client_auth' => ['self_signed_tls_client_auth', [], SelfSignedTlsClientAuth::class];
     }
@@ -72,27 +74,90 @@ class ClientAuthenticationFactoryTest extends TestCase
 
     #[DataProvider('provideAssertions')]
     #[RequiresPhpExtension('openssl')]
-    public function testSignsTheAssertionWithItsOptions(string $name, array $options, string $algorithm, int $lifetime, string $audience)
+    public function testSignsTheAssertionWithItsOptions(string $name, array $options, string $algorithm, int $lifetime)
     {
         $clock = new MockClock('2026-12-25 10:00:00');
 
-        $assertion = (new ClientAuthenticationFactory($clock))->create($name, $options)->authenticate('client', self::TOKEN_ENDPOINT, [])['body']['client_assertion'];
+        $assertion = (new ClientAuthenticationFactory($clock))->create($name, $options, self::ISSUER)->authenticate('client', self::TOKEN_ENDPOINT, [])['body']['client_assertion'];
         $claims = self::decode($assertion, 1);
 
         $this->assertSame($algorithm, self::decode($assertion, 0)['alg']);
         $this->assertSame($clock->now()->getTimestamp(), $claims['iat']);
         $this->assertSame($lifetime, $claims['exp'] - $claims['iat']);
-        $this->assertSame($audience, $claims['aud']);
     }
 
     public static function provideAssertions(): iterable
     {
         $key = json_encode(self::JWK);
 
-        yield 'client_secret_jwt naming the token endpoint' => ['client_secret_jwt', ['secret' => self::SECRET, 'algorithm' => 'HS256', 'lifetime' => 60, 'audience' => null], 'HS256', 60, self::TOKEN_ENDPOINT];
-        yield 'client_secret_jwt' => ['client_secret_jwt', ['secret' => self::SECRET, 'algorithm' => 'HS512', 'lifetime' => 30, 'audience' => 'https://auth.example.com'], 'HS512', 30, 'https://auth.example.com'];
-        yield 'private_key_jwt naming the token endpoint' => ['private_key_jwt', ['key' => $key, 'algorithm' => 'ES256', 'lifetime' => 60, 'audience' => null], 'ES256', 60, self::TOKEN_ENDPOINT];
-        yield 'private_key_jwt naming the issuer' => ['private_key_jwt', ['key' => $key, 'algorithm' => 'ES256', 'lifetime' => 30, 'audience' => 'https://auth.example.com'], 'ES256', 30, 'https://auth.example.com'];
+        yield 'client_secret_jwt' => ['client_secret_jwt', ['secret' => self::SECRET, 'algorithm' => 'HS256', 'lifetime' => 60], 'HS256', 60];
+        yield 'client_secret_jwt with other options' => ['client_secret_jwt', ['secret' => self::SECRET, 'algorithm' => 'HS512', 'lifetime' => 30], 'HS512', 30];
+        yield 'private_key_jwt' => ['private_key_jwt', ['key' => $key, 'algorithm' => 'ES256', 'lifetime' => 60], 'ES256', 60];
+        yield 'private_key_jwt with another lifetime' => ['private_key_jwt', ['key' => $key, 'algorithm' => 'ES256', 'lifetime' => 30], 'ES256', 30];
+    }
+
+    /**
+     * RFC 10070, Section 4: the audience of a client assertion is the issuer identifier and nothing else, explicitly typed.
+     */
+    #[DataProvider('provideAssertionMethods')]
+    #[RequiresPhpExtension('openssl')]
+    public function testNamesTheIssuerAsTheAudienceOfTheAssertion(string $name, array $options)
+    {
+        $assertion = (new ClientAuthenticationFactory())->create($name, $options, 'https://auth.example.com/realms/acme')->authenticate('client', self::TOKEN_ENDPOINT, [])['body']['client_assertion'];
+
+        $this->assertSame('https://auth.example.com/realms/acme', self::decode($assertion, 1)['aud']);
+        $this->assertSame('client-authentication+jwt', self::decode($assertion, 0)['typ']);
+    }
+
+    #[DataProvider('provideAssertionMethods')]
+    public function testRefusesAnAssertionMethodWithoutIssuer(string $name, array $options)
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(\sprintf('The OAuth "%s" client authentication method requires the "issuer" option of the client.', $name));
+
+        (new ClientAuthenticationFactory())->create($name, $options);
+    }
+
+    /**
+     * An env var is only read at runtime, so the configuration could not check the issuer it gives.
+     */
+    #[DataProvider('provideAssertionMethodsAndValuesThatAreNotIssuerIdentifiers')]
+    public function testRefusesAnIssuerThatIsNotAnIssuerIdentifier(string $name, array $options, string $issuer)
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage(\sprintf('The OAuth issuer "%s" is not an issuer identifier, an HTTPS URL without query nor fragment (RFC 8414, Section 2).', $issuer));
+
+        (new ClientAuthenticationFactory())->create($name, $options, $issuer);
+    }
+
+    public static function provideAssertionMethodsAndValuesThatAreNotIssuerIdentifiers(): iterable
+    {
+        foreach (self::provideAssertionMethods() as $method => [$name, $options]) {
+            yield $method.' over HTTP' => [$name, $options, 'http://auth.example.com'];
+            yield $method.' with a query' => [$name, $options, 'https://auth.example.com/?tenant=acme'];
+            yield $method.' with a fragment' => [$name, $options, 'https://auth.example.com/#acme'];
+        }
+    }
+
+    public static function provideAssertionMethods(): iterable
+    {
+        yield 'client_secret_jwt' => ['client_secret_jwt', ['secret' => self::SECRET, 'algorithm' => 'HS256', 'lifetime' => 60]];
+        yield 'private_key_jwt' => ['private_key_jwt', ['key' => json_encode(self::JWK), 'algorithm' => 'ES256', 'lifetime' => 60]];
+    }
+
+    #[DataProvider('provideMethodsWithoutAssertion')]
+    public function testCreatesTheOtherMethodsWithoutIssuer(string $name, array $options, string $class)
+    {
+        $this->assertInstanceOf($class, (new ClientAuthenticationFactory())->create($name, $options));
+    }
+
+    public static function provideMethodsWithoutAssertion(): iterable
+    {
+        foreach (self::provideMethods() as $method => $arguments) {
+            if (!\in_array($method, ['client_secret_jwt', 'private_key_jwt'], true)) {
+                yield $method => $arguments;
+            }
+        }
     }
 
     public function testRefusesAMethodOfAnotherFactory()

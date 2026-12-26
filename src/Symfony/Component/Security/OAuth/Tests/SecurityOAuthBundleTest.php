@@ -76,6 +76,8 @@ class SecurityOAuthBundleTest extends TestCase
 
     private const TOKEN_ENDPOINT = 'https://auth.example.com/oauth2/token';
 
+    private const ISSUER = 'https://auth.example.com';
+
     private const ENV_PLACEHOLDER = 'env_cac5551729145e16_TOKEN_ENDPOINT_8c8cc2e8d9f2ef8ded4be057914a1551';
 
     public function testTheConfigurationRootIsSecurityOauth()
@@ -92,6 +94,7 @@ class SecurityOAuthBundleTest extends TestCase
                 'billing' => [
                     'token_endpoint' => self::TOKEN_ENDPOINT,
                     'client_id' => 'billing-client',
+                    'issuer' => self::ISSUER,
                     'client_authentication' => ['private_key_jwt' => ['key' => $key, 'algorithm' => 'ES256']],
                     'token_type' => ['dpop' => ['key' => $key, 'algorithm' => 'ES256']],
                 ],
@@ -131,7 +134,8 @@ class SecurityOAuthBundleTest extends TestCase
                 'billing' => [
                     'token_endpoint' => self::TOKEN_ENDPOINT,
                     'client_id' => 'billing-client',
-                    'client_authentication' => ['private_key_jwt' => ['key' => $key, 'algorithm' => 'ES256', 'lifetime' => 60, 'audience' => null]],
+                    'issuer' => self::ISSUER,
+                    'client_authentication' => ['private_key_jwt' => ['key' => $key, 'algorithm' => 'ES256', 'lifetime' => 60]],
                     'token_type' => ['dpop' => ['key' => $key, 'algorithm' => 'ES256']],
                     'http_client' => 'http_client',
                 ],
@@ -140,6 +144,7 @@ class SecurityOAuthBundleTest extends TestCase
                     'client_id' => 'google-client',
                     'client_authentication' => ['none' => []],
                     'http_client' => 'google.http_client',
+                    'issuer' => null,
                     'token_type' => ['bearer' => []],
                 ],
             ],
@@ -196,7 +201,7 @@ class SecurityOAuthBundleTest extends TestCase
     #[DataProvider('provideClientAuthentications')]
     public function testProcessesEachClientAuthentication(mixed $clientAuthentication, array $expected)
     {
-        $config = self::process(['clients' => ['app' => self::client(['client_authentication' => $clientAuthentication, 'client_certificate' => '/path/to/client.pem'])]]);
+        $config = self::process(['clients' => ['app' => self::client(['client_authentication' => $clientAuthentication, 'client_certificate' => '/path/to/client.pem', 'issuer' => self::ISSUER])]]);
 
         $this->assertSame($expected, $config['clients']['app']['client_authentication']);
     }
@@ -211,10 +216,10 @@ class SecurityOAuthBundleTest extends TestCase
         yield 'none' => [['none' => null], ['none' => []]];
         yield 'none as a string' => ['none', ['none' => []]];
         yield 'client_secret_basic from an env var' => [['client_secret_basic' => '%env(OAUTH_CLIENT_SECRET)%'], ['client_secret_basic' => ['secret' => '%env(OAUTH_CLIENT_SECRET)%']]];
-        yield 'client_secret_jwt as a string' => [['client_secret_jwt' => 'secret'], ['client_secret_jwt' => ['secret' => 'secret', 'algorithm' => 'HS256', 'lifetime' => 60, 'audience' => null]]];
-        yield 'client_secret_jwt' => [['client_secret_jwt' => ['secret' => 'secret', 'algorithm' => 'HS512', 'lifetime' => 30, 'audience' => 'https://auth.example.com']], ['client_secret_jwt' => ['secret' => 'secret', 'algorithm' => 'HS512', 'lifetime' => 30, 'audience' => 'https://auth.example.com']]];
-        yield 'private_key_jwt as a string' => [['private_key_jwt' => $key], ['private_key_jwt' => ['key' => $key, 'algorithm' => 'RS256', 'lifetime' => 60, 'audience' => null]]];
-        yield 'private_key_jwt' => [['private_key_jwt' => ['key' => $key, 'algorithm' => 'ES256', 'lifetime' => 30, 'audience' => 'https://auth.example.com']], ['private_key_jwt' => ['key' => $key, 'algorithm' => 'ES256', 'lifetime' => 30, 'audience' => 'https://auth.example.com']]];
+        yield 'client_secret_jwt as a string' => [['client_secret_jwt' => 'secret'], ['client_secret_jwt' => ['secret' => 'secret', 'algorithm' => 'HS256', 'lifetime' => 60]]];
+        yield 'client_secret_jwt' => [['client_secret_jwt' => ['secret' => 'secret', 'algorithm' => 'HS512', 'lifetime' => 30]], ['client_secret_jwt' => ['secret' => 'secret', 'algorithm' => 'HS512', 'lifetime' => 30]]];
+        yield 'private_key_jwt as a string' => [['private_key_jwt' => $key], ['private_key_jwt' => ['key' => $key, 'algorithm' => 'RS256', 'lifetime' => 60]]];
+        yield 'private_key_jwt' => [['private_key_jwt' => ['key' => $key, 'algorithm' => 'ES256', 'lifetime' => 30]], ['private_key_jwt' => ['key' => $key, 'algorithm' => 'ES256', 'lifetime' => 30]]];
         yield 'tls_client_auth' => [['tls_client_auth' => null], ['tls_client_auth' => []]];
         yield 'tls_client_auth as a string' => ['tls_client_auth', ['tls_client_auth' => []]];
         yield 'self_signed_tls_client_auth as a string' => ['self_signed_tls_client_auth', ['self_signed_tls_client_auth' => []]];
@@ -267,11 +272,11 @@ class SecurityOAuthBundleTest extends TestCase
     public function testReplacesTheTypesOfAnEarlierConfiguration()
     {
         $config = self::process(
-            ['clients' => ['app' => self::client(['client_authentication' => ['client_secret_basic' => 'secret'], 'token_type' => ['dpop' => '{}']])]],
+            ['clients' => ['app' => self::client(['client_authentication' => ['client_secret_basic' => 'secret'], 'token_type' => ['dpop' => '{}'], 'issuer' => self::ISSUER])]],
             ['clients' => ['app' => ['client_authentication' => ['private_key_jwt' => '{}'], 'token_type' => 'bearer']]],
         );
 
-        $this->assertSame(['private_key_jwt' => ['key' => '{}', 'algorithm' => 'RS256', 'lifetime' => 60, 'audience' => null]], $config['clients']['app']['client_authentication']);
+        $this->assertSame(['private_key_jwt' => ['key' => '{}', 'algorithm' => 'RS256', 'lifetime' => 60]], $config['clients']['app']['client_authentication']);
         $this->assertSame(['bearer' => []], $config['clients']['app']['token_type']);
     }
 
@@ -304,6 +309,57 @@ class SecurityOAuthBundleTest extends TestCase
         yield 'a name under localhost' => ['http://idp.localhost/'];
         yield 'an env var' => [self::ENV_PLACEHOLDER];
         yield 'an env var host' => ['https://'.self::ENV_PLACEHOLDER.'/v1/'];
+    }
+
+    #[DataProvider('provideIssuers')]
+    public function testAcceptsAnIssuer(string $issuer)
+    {
+        $config = self::process(['clients' => ['app' => self::client(['client_authentication' => ['private_key_jwt' => '{}'], 'issuer' => $issuer])]]);
+
+        $this->assertSame($issuer, $config['clients']['app']['issuer']);
+    }
+
+    public static function provideIssuers(): iterable
+    {
+        yield 'HTTPS' => ['https://auth.example.com'];
+        yield 'HTTPS with a path' => ['https://auth.example.com/realms/acme'];
+        yield 'HTTPS with a trailing slash' => ['https://auth.example.com/'];
+        yield 'HTTPS in capitals' => ['HTTPS://auth.example.com'];
+        yield 'localhost' => ['http://localhost:8080'];
+        yield 'IPv4 loopback' => ['http://127.0.0.1/'];
+        yield 'IPv6 loopback' => ['http://[::1]:8080'];
+        yield 'a name under localhost' => ['http://idp.localhost'];
+        yield 'an env var' => ['%env(OAUTH_ISSUER)%'];
+        yield 'an env var placeholder' => [self::ENV_PLACEHOLDER];
+        yield 'an env var host' => ['https://'.self::ENV_PLACEHOLDER.'/realms/acme'];
+    }
+
+    #[DataProvider('provideClientAuthenticationsWithoutAssertion')]
+    public function testTheIssuerIsOnlyRequiredByTheAssertionMethods(mixed $clientAuthentication)
+    {
+        $config = self::process(['clients' => ['app' => self::client(['client_authentication' => $clientAuthentication, 'client_certificate' => '/path/to/client.pem'])]]);
+
+        $this->assertNull($config['clients']['app']['issuer']);
+    }
+
+    /**
+     * Before Symfony 8.3, a string node turns null into an empty string, which the registration refuses.
+     */
+    public function testLeavesANullIssuerOut()
+    {
+        $container = self::load(['clients' => ['app' => self::client(['issuer' => null])]]);
+
+        $this->assertSame(['client_secret_basic', ['secret' => 'secret'], null], $container->getDefinition('security_oauth.client_authentication.app')->getArguments());
+    }
+
+    public static function provideClientAuthenticationsWithoutAssertion(): iterable
+    {
+        yield 'client_secret_basic' => [['client_secret_basic' => 'secret']];
+        yield 'client_secret_post' => [['client_secret_post' => 'secret']];
+        yield 'none' => ['none'];
+        yield 'tls_client_auth' => ['tls_client_auth'];
+        yield 'self_signed_tls_client_auth' => ['self_signed_tls_client_auth'];
+        yield 'a method of your own' => [['acme' => ['region' => 'eu']]];
     }
 
     #[DataProvider('provideLocks')]
@@ -365,7 +421,18 @@ class SecurityOAuthBundleTest extends TestCase
         yield 'a zero lifetime' => [['clients' => ['app' => self::client(['client_authentication' => ['client_secret_jwt' => ['secret' => 'secret', 'lifetime' => 0]]])]], 'The value 0 is too small for path "security_oauth.clients.app.client_authentication.client_secret_jwt.lifetime".'];
         yield 'private_key_jwt without key' => [['clients' => ['app' => self::client(['client_authentication' => ['private_key_jwt' => ['algorithm' => 'ES256']]])]], 'The child config "key" under "security_oauth.clients.app.client_authentication.private_key_jwt" must be configured'];
         yield 'a MAC algorithm for private_key_jwt' => [['clients' => ['app' => self::client(['client_authentication' => ['private_key_jwt' => ['key' => '{}', 'algorithm' => 'HS256']]])]], 'The value "HS256" is not allowed for path "security_oauth.clients.app.client_authentication.private_key_jwt.algorithm".'];
-        yield 'an empty audience' => [['clients' => ['app' => self::client(['client_authentication' => ['private_key_jwt' => ['key' => '{}', 'audience' => '']]])]], 'The path "security_oauth.clients.app.client_authentication.private_key_jwt.audience" cannot contain an empty value, but got "".'];
+        yield 'an audience for private_key_jwt' => [['clients' => ['app' => self::client(['client_authentication' => ['private_key_jwt' => ['key' => '{}', 'audience' => self::ISSUER]], 'issuer' => self::ISSUER])]], 'Unrecognized option "audience" under "security_oauth.clients.app.client_authentication.private_key_jwt"'];
+        yield 'an audience for client_secret_jwt' => [['clients' => ['app' => self::client(['client_authentication' => ['client_secret_jwt' => ['secret' => 'secret', 'audience' => self::TOKEN_ENDPOINT]], 'issuer' => self::ISSUER])]], 'Unrecognized option "audience" under "security_oauth.clients.app.client_authentication.client_secret_jwt"'];
+        yield 'client_secret_jwt without issuer' => [['clients' => ['app' => self::client(['client_authentication' => ['client_secret_jwt' => 'secret']])]], 'Invalid configuration for path "security_oauth.clients.app": The OAuth "client_secret_jwt" and "private_key_jwt" methods require the "issuer" option.'];
+        yield 'private_key_jwt without issuer' => [['clients' => ['app' => self::client(['client_authentication' => ['private_key_jwt' => '{}']])]], 'Invalid configuration for path "security_oauth.clients.app": The OAuth "client_secret_jwt" and "private_key_jwt" methods require the "issuer" option.'];
+        yield 'private_key_jwt with a null issuer' => [['clients' => ['app' => self::client(['client_authentication' => ['private_key_jwt' => '{}'], 'issuer' => null])]], 'The OAuth "client_secret_jwt" and "private_key_jwt" methods require the "issuer" option.'];
+        yield 'an issuer over HTTP' => [['clients' => ['app' => self::client(['issuer' => 'http://auth.example.com'])]], 'Invalid configuration for path "security_oauth.clients.app.issuer": The OAuth "issuer" must be an issuer identifier, an HTTPS URL without query nor fragment (RFC 8414, Section 2), got "http:\/\/auth.example.com".'];
+        yield 'an issuer over another scheme' => [['clients' => ['app' => self::client(['issuer' => 'ftp://auth.example.com'])]], 'The OAuth "issuer" must be an issuer identifier'];
+        yield 'an issuer with a query' => [['clients' => ['app' => self::client(['issuer' => 'https://auth.example.com/?tenant=acme'])]], 'The OAuth "issuer" must be an issuer identifier'];
+        yield 'an issuer with an empty query' => [['clients' => ['app' => self::client(['issuer' => 'https://auth.example.com/?'])]], 'The OAuth "issuer" must be an issuer identifier'];
+        yield 'an issuer with a fragment' => [['clients' => ['app' => self::client(['issuer' => 'https://auth.example.com/#acme'])]], 'The OAuth "issuer" must be an issuer identifier'];
+        yield 'an issuer with an empty fragment' => [['clients' => ['app' => self::client(['issuer' => 'https://auth.example.com#'])]], 'The OAuth "issuer" must be an issuer identifier'];
+        yield 'an issuer of another type' => [['clients' => ['app' => self::client(['issuer' => 42])]], 'Invalid type for path "security_oauth.clients.app.issuer". Expected "string"'];
         yield 'a string for a method of your own' => [['clients' => ['app' => self::client(['client_authentication' => ['acme' => 'secret']])]], 'Invalid configuration for path "security_oauth.clients.app.client_authentication": The "acme" type takes an array of options, or nothing, got "string".'];
         yield 'true for a method of your own' => [['clients' => ['app' => self::client(['client_authentication' => ['acme' => true]])]], 'The "acme" type takes an array of options, or nothing, got "bool".'];
         yield 'a service id' => [['clients' => ['app' => self::client(['client_authentication' => ['id' => 'app.client_authentication']])]], 'Invalid configuration for path "security_oauth.clients.app.client_authentication": The "id" type takes an array of options, or nothing, got "string".'];
@@ -420,6 +487,14 @@ class SecurityOAuthBundleTest extends TestCase
         $this->expectExceptionMessage('The "security_oauth.clients.app.token_endpoint" option cannot be empty.');
 
         self::load(['clients' => ['app' => self::client(['token_endpoint' => ''])]]);
+    }
+
+    public function testRefusesAnEmptyIssuer()
+    {
+        $this->expectException(DependencyInjectionInvalidArgumentException::class);
+        $this->expectExceptionMessage('The "security_oauth.clients.app.issuer" option cannot be empty.');
+
+        self::load(['clients' => ['app' => self::client(['issuer' => ''])]]);
     }
 
     public function testRefusesAnEmptyBaseUri()
@@ -479,7 +554,7 @@ class SecurityOAuthBundleTest extends TestCase
             $clock,
         ], $tokenEndpoint->getArguments());
 
-        self::assertType($container, 'security_oauth.client_authentication.billing', ClientAuthenticationInterface::class, ['client_secret_basic', ['secret' => 'secret']], 'security_oauth.client_authentication_factory', 'security_oauth.clients.billing.client_authentication');
+        self::assertType($container, 'security_oauth.client_authentication.billing', ClientAuthenticationInterface::class, ['client_secret_basic', ['secret' => 'secret'], null], 'security_oauth.client_authentication_factory', 'security_oauth.clients.billing.client_authentication');
         self::assertType($container, 'security_oauth.token_type.billing', AccessTokenTypeInterface::class, ['bearer', []], 'security_oauth.access_token_type_factory', 'security_oauth.clients.billing.token_type');
         self::assertType($container, 'security_oauth.grant.invoices.client', GrantInterface::class, ['client_credentials', ['scopes' => ['invoices:read'], 'resources' => ['https://invoices.example.com/'], 'parameters' => ['audience' => 'invoices']]], 'security_oauth.grant_factory', 'security_oauth.http_clients.invoices.client.grant');
 
@@ -621,8 +696,29 @@ class SecurityOAuthBundleTest extends TestCase
         yield 'none' => [['client_authentication' => 'none'], NoClientAuthentication::class];
         yield 'tls_client_auth' => [['client_authentication' => 'tls_client_auth', 'client_certificate' => '/path/to/client.pem'], TlsClientAuth::class];
         yield 'self_signed_tls_client_auth' => [['client_authentication' => ['self_signed_tls_client_auth' => null], 'client_certificate' => '/path/to/client.pem'], SelfSignedTlsClientAuth::class];
-        yield 'client_secret_jwt' => [['client_authentication' => ['client_secret_jwt' => 'a-client-secret-of-thirty-two-by']], ClientSecretJwt::class];
-        yield 'private_key_jwt' => [['client_authentication' => ['private_key_jwt' => ['key' => $key, 'algorithm' => 'ES256']]], PrivateKeyJwt::class];
+        yield 'client_secret_jwt' => [['client_authentication' => ['client_secret_jwt' => 'a-client-secret-of-thirty-two-by'], 'issuer' => self::ISSUER], ClientSecretJwt::class];
+        yield 'private_key_jwt' => [['client_authentication' => ['private_key_jwt' => ['key' => $key, 'algorithm' => 'ES256']], 'issuer' => self::ISSUER], PrivateKeyJwt::class];
+    }
+
+    /**
+     * RFC 10070, Section 4: the audience of a client assertion is the issuer identifier and nothing else.
+     */
+    #[DataProvider('provideAssertionMethods')]
+    #[RequiresPhpExtension('openssl')]
+    public function testBuildsAnAssertionNamingTheIssuer(array $clientAuthentication)
+    {
+        $container = self::compile(['clients' => ['app' => self::client(['client_authentication' => $clientAuthentication, 'issuer' => self::ISSUER])]]);
+
+        $assertion = $container->get('security_oauth.client_authentication.app')->authenticate('client', self::TOKEN_ENDPOINT, [])['body']['client_assertion'];
+
+        $this->assertSame(self::ISSUER, self::decodeJwt($assertion, 1)['aud']);
+        $this->assertSame('client-authentication+jwt', self::decodeJwt($assertion, 0)['typ']);
+    }
+
+    public static function provideAssertionMethods(): iterable
+    {
+        yield 'client_secret_jwt' => [['client_secret_jwt' => 'a-client-secret-of-thirty-two-by']];
+        yield 'private_key_jwt' => [['private_key_jwt' => ['key' => json_encode(self::JWK), 'algorithm' => 'ES256']]];
     }
 
     public function testBuildsAClientAuthenticationFromItsShortForm()
@@ -693,7 +789,7 @@ class SecurityOAuthBundleTest extends TestCase
         $this->assertSame($tokenTypeFactory->created[0], $tokenEndpoint->getAccessTokenType());
         $this->assertSame($tokenTypeFactory->created[0], self::read($httpClient, 'accessTokenType'));
 
-        $this->assertSame([['acme_auth', ['region' => 'eu']]], $clientAuthenticationFactory->calls);
+        $this->assertSame([['acme_auth', ['region' => 'eu'], null]], $clientAuthenticationFactory->calls);
         $this->assertSame($clientAuthenticationFactory->created[0], self::read($tokenEndpoint, 'clientAuthentication'));
 
         $this->assertSame([['acme_one', ['audience' => 'api']]], $grantFactory->calls);
@@ -703,6 +799,17 @@ class SecurityOAuthBundleTest extends TestCase
         $this->assertInstanceOf(ClientSecretBasic::class, self::read($otherTokenEndpoint, 'clientAuthentication'));
         $this->assertInstanceOf(ClientCredentialsGrant::class, self::read($otherTokenProvider, 'grant'));
         $this->assertSame([], $container->findTaggedServiceIds('security_oauth.type'));
+    }
+
+    public function testGivesTheIssuerToTheFactoryOfTheApplication()
+    {
+        $container = self::compile([
+            'clients' => ['app' => self::client(['client_authentication' => ['acme_auth' => ['region' => 'eu']], 'issuer' => self::ISSUER])],
+        ], self::registerFactoriesOfTheApplication(...));
+
+        $container->get('security_oauth.client.app');
+
+        $this->assertSame([['acme_auth', ['region' => 'eu'], self::ISSUER]], $container->get('test.client_authentication_factory')->calls);
     }
 
     public function testBuildsTwoTypesWithOneFactory()
@@ -826,11 +933,69 @@ class SecurityOAuthBundleTest extends TestCase
             unset($_ENV['OAUTH_ACME_SECRET'], $_ENV['OAUTH_CLIENT_SECRET'], $_ENV['OAUTH_DPOP_KEY']);
         }
 
-        $this->assertSame([['acme_auth', ['secret' => 'secret-read-at-runtime']]], $dumped->get('test.client_authentication_factory')->calls);
+        $this->assertSame([['acme_auth', ['secret' => 'secret-read-at-runtime'], null]], $dumped->get('test.client_authentication_factory')->calls);
         $this->assertSame('client:client-secret-read-at-runtime', self::read($shipped, 'clientAuthentication')->authenticate('client', self::TOKEN_ENDPOINT, [])['auth_basic']);
         $tokenType = $shipped->getAccessTokenType();
         $this->assertInstanceOf(DpopTokenType::class, $tokenType);
         $this->assertSame(['jkt' => (new JWK(self::JWK))->thumbprint('sha256')], $tokenType->getConfirmation());
+    }
+
+    #[RequiresPhpExtension('openssl')]
+    public function testReadsAnEnvVarIssuerAtRuntime()
+    {
+        $container = self::compile([
+            'clients' => [
+                'app' => self::client(['client_authentication' => ['acme_auth' => []], 'issuer' => '%env(OAUTH_ISSUER)%', 'http_client' => 'test.auth_http_client']),
+                'shipped' => self::client(['client_authentication' => ['private_key_jwt' => ['key' => json_encode(self::JWK), 'algorithm' => 'ES256']], 'issuer' => '%env(OAUTH_ISSUER)%', 'http_client' => 'test.auth_http_client']),
+            ],
+        ], static function (ContainerBuilder $container): void {
+            self::registerFactoriesOfTheApplication($container);
+            $container->register('test.auth_http_client', HttpClientInterface::class)->setSynthetic(true);
+        });
+
+        $dumped = self::dump($container);
+        $dumped->set('test.auth_http_client', new MockHttpClient());
+        $_ENV['OAUTH_ISSUER'] = 'https://tenant.example.com/realms/acme';
+
+        try {
+            $dumped->get('security_oauth.client.app');
+            $assertion = $dumped->get('security_oauth.client_authentication.shipped')->authenticate('client', self::TOKEN_ENDPOINT, [])['body']['client_assertion'];
+        } finally {
+            unset($_ENV['OAUTH_ISSUER']);
+        }
+
+        $this->assertSame([['acme_auth', [], 'https://tenant.example.com/realms/acme']], $dumped->get('test.client_authentication_factory')->calls);
+        $this->assertSame('https://tenant.example.com/realms/acme', self::decodeJwt($assertion, 1)['aud']);
+    }
+
+    /**
+     * An env var is not a URL while the container compiles, so the issuer it gives is checked when the assertion is built.
+     */
+    #[DataProvider('provideEnvVarIssuersThatAreNotIssuerIdentifiers')]
+    public function testRefusesAnEnvVarIssuerThatIsNotAnIssuerIdentifierAtRuntime(string $issuer, string $message)
+    {
+        $dumped = self::dump(self::compile(['clients' => ['app' => self::client(['client_authentication' => ['client_secret_jwt' => 'a-client-secret-of-thirty-two-by'], 'issuer' => '%env(OAUTH_ISSUER)%', 'http_client' => 'test.auth_http_client'])]], static function (ContainerBuilder $container): void {
+            $container->register('test.auth_http_client', HttpClientInterface::class)->setSynthetic(true);
+        }));
+        $_ENV['OAUTH_ISSUER'] = $issuer;
+
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage($message);
+
+        try {
+            $dumped->get('security_oauth.client_authentication.app');
+        } finally {
+            unset($_ENV['OAUTH_ISSUER']);
+        }
+    }
+
+    public static function provideEnvVarIssuersThatAreNotIssuerIdentifiers(): iterable
+    {
+        yield 'empty' => ['', 'The OAuth issuer "" is not an issuer identifier, an HTTPS URL without query nor fragment (RFC 8414, Section 2).'];
+        yield 'relative' => ['auth.example.com', 'The OAuth issuer "auth.example.com" is not an issuer identifier'];
+        yield 'HTTP' => ['http://auth.example.com', 'The OAuth issuer "http://auth.example.com" is not an issuer identifier'];
+        yield 'with a query' => ['https://auth.example.com/?tenant=acme', 'The OAuth issuer "https://auth.example.com/?tenant=acme" is not an issuer identifier'];
+        yield 'with a fragment' => ['https://auth.example.com/#acme', 'The OAuth issuer "https://auth.example.com/#acme" is not an issuer identifier'];
     }
 
     #[RequiresPhpExtension('openssl')]
@@ -1112,6 +1277,25 @@ class SecurityOAuthBundleTest extends TestCase
         return $container;
     }
 
+    /**
+     * Dumps a compiled container, so that its env vars are read when a service is built.
+     */
+    private static function dump(ContainerBuilder $container): ContainerInterface
+    {
+        $class = 'SecurityOAuthBundleTestContainer'.bin2hex(random_bytes(8));
+        eval('?>'.(new PhpDumper($container))->dump(['class' => $class]));
+
+        return new $class();
+    }
+
+    /**
+     * @return array<string, mixed>
+     */
+    private static function decodeJwt(string $jwt, int $part): array
+    {
+        return json_decode(base64_decode(strtr(explode('.', $jwt)[$part], '-_', '+/')), true, 512, \JSON_THROW_ON_ERROR);
+    }
+
     private static function registerFactoriesOfTheApplication(ContainerBuilder $container): void
     {
         $container->register('test.token_type_factory', AccessTokenTypeFactoryOfTheApplication::class)->setAutoconfigured(true);
@@ -1181,9 +1365,9 @@ class ClientAuthenticationFactoryOfTheApplication implements ClientAuthenticatio
     public array $calls = [];
     public array $created = [];
 
-    public function create(string $name, array $options): ClientAuthenticationInterface
+    public function create(string $name, array $options, ?string $issuer = null): ClientAuthenticationInterface
     {
-        $this->calls[] = [$name, $options];
+        $this->calls[] = [$name, $options, $issuer];
 
         return $this->created[] = new ClientSecretPost('secret');
     }

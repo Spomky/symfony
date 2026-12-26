@@ -133,6 +133,11 @@ class SecurityOAuthBundle extends AbstractBundle
                         && (isset($v['client_authentication']['tls_client_auth']) || isset($v['client_authentication']['self_signed_tls_client_auth'])))
                     ->thenInvalid('The OAuth "tls_client_auth" and "self_signed_tls_client_auth" methods require the "client_certificate" option.')
                 ->end()
+                ->validate()
+                    ->ifTrue(static fn (array $v): bool => !isset($v['issuer'])
+                        && (isset($v['client_authentication']['client_secret_jwt']) || isset($v['client_authentication']['private_key_jwt'])))
+                    ->thenInvalid('The OAuth "client_secret_jwt" and "private_key_jwt" methods require the "issuer" option.')
+                ->end()
                 ->children()
                     ->stringNode('token_endpoint')
                         ->isRequired()
@@ -146,6 +151,18 @@ class SecurityOAuthBundle extends AbstractBundle
                         ->isRequired()
                         ->cannotBeEmpty()
                         ->info('The client identifier.')
+                    ->end()
+                    ->stringNode('issuer')
+                        ->defaultNull()
+                        ->beforeNormalization()
+                            ->ifNull()
+                            ->thenUnset()
+                        ->end()
+                        ->validate()
+                            ->ifTrue(static fn (?string $v): bool => self::isInvalidIssuer($v))
+                            ->thenInvalid('The OAuth "issuer" must be an issuer identifier, an HTTPS URL without query nor fragment (RFC 8414, Section 2), got %s. Use HTTPS, or a loopback host (localhost, 127.0.0.1, ::1 or a name under localhost) for local development.')
+                        ->end()
+                        ->info('The issuer identifier of the authorization server (RFC 8414), which client assertions name as their audience (RFC 10070). Required by "client_secret_jwt" and "private_key_jwt".')
                     ->end()
                     ->append(self::createClientAuthenticationNode())
                     ->append(self::createClientCertificateNode())
@@ -192,7 +209,6 @@ class SecurityOAuthBundle extends AbstractBundle
                             ->info('The MAC algorithm the assertion is signed with.')
                         ->end()
                         ->append(self::createLifetimeNode())
-                        ->append(self::createAudienceNode())
                     ->end()
                 )
                 ->append(self::createOptionsNode('private_key_jwt', 'A JWT assertion signed with the private key of the client (OIDC Core 1.0, Section 9). The server only holds the public key.', 'key', true)
@@ -205,7 +221,6 @@ class SecurityOAuthBundle extends AbstractBundle
                             ->info('The signature algorithm the assertion is signed with.')
                         ->end()
                         ->append(self::createLifetimeNode())
-                        ->append(self::createAudienceNode())
                     ->end()
                 )
                 ->append(self::createOptionsNode('tls_client_auth', 'Authenticates with "client_certificate", issued by a certificate authority.'))
@@ -610,6 +625,23 @@ class SecurityOAuthBundle extends AbstractBundle
     }
 
     /**
+     * Whether an issuer is absolute and not an issuer identifier, so that an env var, which is not a URL yet, is left to the runtime.
+     *
+     * The issuer is not declared with cannotBeEmpty() either, so an empty one is refused when the services are registered.
+     * A null issuer is unset, as a string node turns it into an empty one before Symfony 8.3.
+     */
+    private static function isInvalidIssuer(?string $issuer): bool
+    {
+        if (null === $issuer) {
+            return false;
+        }
+
+        $parts = parse_url($issuer);
+
+        return \is_array($parts) && isset($parts['scheme'], $parts['host']) && !ConfiguredIssuer::isIssuerIdentifier($issuer);
+    }
+
+    /**
      * Registers the factories of the types this package ships, under the tags a factory of the application uses.
      */
     private static function registerFactories(ContainerBuilder $container): void
@@ -646,6 +678,10 @@ class SecurityOAuthBundle extends AbstractBundle
             throw new InvalidArgumentException(\sprintf('The "security_oauth.clients.%s.token_endpoint" option cannot be empty.', $name));
         }
 
+        if ('' === $config['issuer']) {
+            throw new InvalidArgumentException(\sprintf('The "security_oauth.clients.%s.issuer" option cannot be empty.', $name));
+        }
+
         $certificateOptions = [];
 
         if (isset($config['client_certificate'])) {
@@ -661,7 +697,7 @@ class SecurityOAuthBundle extends AbstractBundle
                 new Reference($config['http_client']),
                 $config['token_endpoint'],
                 $config['client_id'],
-                self::registerType($container, 'security_oauth.client_authentication.'.$name, ClientAuthenticationInterface::class, 'security_oauth.client_authentication_factory', $config['client_authentication'], 'clients.'.$name.'.client_authentication'),
+                self::registerType($container, 'security_oauth.client_authentication.'.$name, ClientAuthenticationInterface::class, 'security_oauth.client_authentication_factory', $config['client_authentication'], 'clients.'.$name.'.client_authentication', [$config['issuer']]),
                 self::registerType($container, 'security_oauth.token_type.'.$name, AccessTokenTypeInterface::class, 'security_oauth.access_token_type_factory', $config['token_type'], 'clients.'.$name.'.token_type'),
                 $certificateOptions,
                 self::createClock(),
@@ -711,17 +747,18 @@ class SecurityOAuthBundle extends AbstractBundle
     /**
      * Registers the service of a configured type, which ResolveTypeFactoriesPass builds with the factory tagged with its name.
      *
-     * The name and the options are the arguments of create(), so that the env vars of the options are read at runtime.
+     * The name, the options and the given arguments are the arguments of create(), so that their env vars are read at runtime.
      *
-     * @param array<string, array<string, mixed>> $config The name of the type, and its options
-     * @param string                              $path   The path of the option under "security_oauth", for the error message
+     * @param array<string, array<string, mixed>> $config    The name of the type, and its options
+     * @param string                              $path      The path of the option under "security_oauth", for the error message
+     * @param list<mixed>                         $arguments The arguments of create() after the options
      */
-    private static function registerType(ContainerBuilder $container, string $id, string $class, string $factoryTag, array $config, string $path): Reference
+    private static function registerType(ContainerBuilder $container, string $id, string $class, string $factoryTag, array $config, string $path, array $arguments = []): Reference
     {
         $type = (string) array_key_first($config);
 
         $container->register($id, $class)
-            ->setArguments([$type, $config[$type]])
+            ->setArguments([$type, $config[$type], ...$arguments])
             ->addTag('security_oauth.type', ['factory_tag' => $factoryTag, 'path' => 'security_oauth.'.$path]);
 
         return new Reference($id);

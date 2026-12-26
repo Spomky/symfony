@@ -31,6 +31,7 @@ use Symfony\Component\Security\OAuth\ClientAuthentication\NoClientAuthentication
 use Symfony\Component\Security\OAuth\ClientAuthentication\PrivateKeyJwt;
 use Symfony\Component\Security\OAuth\ClientAuthentication\SelfSignedTlsClientAuth;
 use Symfony\Component\Security\OAuth\ClientAuthentication\TlsClientAuth;
+use Symfony\Component\Security\OAuth\ConfiguredIssuer;
 use Symfony\Component\Security\OAuth\DeviceAuthorization;
 use Symfony\Component\Security\OAuth\Dpop\DpopProofFactory;
 use Symfony\Component\Security\OAuth\Exception\InvalidArgumentException;
@@ -52,6 +53,8 @@ use Symfony\Contracts\HttpClient\HttpClientInterface;
 class TokenEndpointTest extends TestCase
 {
     private const TOKEN_ENDPOINT = 'https://as.example.com/token';
+
+    private const ISSUER = 'https://as.example.com';
 
     private const DEVICE_AUTHORIZATION_ENDPOINT = 'https://as.example.com/device_authorization';
 
@@ -217,14 +220,14 @@ class TokenEndpointTest extends TestCase
                 self::assertSame('client-secret', $body['client_secret']);
                 self::assertNull($authorization);
             }],
-            'client_secret_jwt' => [new ClientSecretJwt(str_repeat('s', 32)), static function (array $body, ?string $authorization): void {
+            'client_secret_jwt' => [new ClientSecretJwt(str_repeat('s', 32), 'HS256', 60, null, new ConfiguredIssuer(self::ISSUER)), static function (array $body, ?string $authorization): void {
                 self::assertSame(ClientSecretJwt::ASSERTION_TYPE, $body['client_assertion_type']);
-                self::assertSame(['iss' => 'client-id', 'sub' => 'client-id', 'aud' => self::TOKEN_ENDPOINT], array_intersect_key(self::decodePayload($body['client_assertion']), ['iss' => 0, 'sub' => 0, 'aud' => 0]));
+                self::assertSame(['iss' => 'client-id', 'sub' => 'client-id', 'aud' => self::ISSUER], array_intersect_key(self::decodePayload($body['client_assertion']), ['iss' => 0, 'sub' => 0, 'aud' => 0]));
                 self::assertNull($authorization);
             }],
-            'private_key_jwt' => [new PrivateKeyJwt(new JWK(self::JWK), 'ES256'), static function (array $body, ?string $authorization): void {
+            'private_key_jwt' => [new PrivateKeyJwt(new JWK(self::JWK), 'ES256', 60, null, new ConfiguredIssuer(self::ISSUER)), static function (array $body, ?string $authorization): void {
                 self::assertSame(PrivateKeyJwt::ASSERTION_TYPE, $body['client_assertion_type']);
-                self::assertSame(['iss' => 'client-id', 'sub' => 'client-id', 'aud' => self::TOKEN_ENDPOINT], array_intersect_key(self::decodePayload($body['client_assertion']), ['iss' => 0, 'sub' => 0, 'aud' => 0]));
+                self::assertSame(['iss' => 'client-id', 'sub' => 'client-id', 'aud' => self::ISSUER], array_intersect_key(self::decodePayload($body['client_assertion']), ['iss' => 0, 'sub' => 0, 'aud' => 0]));
                 self::assertNull($authorization);
             }],
             'none' => [new NoClientAuthentication(), static function (array $body, ?string $authorization): void {
@@ -273,7 +276,7 @@ class TokenEndpointTest extends TestCase
         $endpoint = $this->createDpopEndpoint(
             new JsonMockResponse(['error' => 'use_dpop_nonce'], ['http_code' => 400, 'response_headers' => ['DPoP-Nonce' => 'nonce-1']]),
             new JsonMockResponse(['access_token' => 'access-123', 'token_type' => 'DPoP']),
-            new PrivateKeyJwt(new JWK(self::JWK), 'ES256'),
+            new PrivateKeyJwt(new JWK(self::JWK), 'ES256', 60, null, new ConfiguredIssuer(self::ISSUER)),
         );
 
         $this->assertSame('access-123', $endpoint->requestToken($grant)->getToken());
@@ -621,15 +624,36 @@ class TokenEndpointTest extends TestCase
         $this->assertSame(self::TOKEN_ENDPOINT, self::decodePayload($this->sentHeader(0, 'DPoP'))['htu']);
     }
 
+    /**
+     * RFC 10070, Section 5: the assertion sent to the pushed authorization request endpoint names the issuer too.
+     */
     public function testRequestCanBeMadeToAnotherEndpointOfTheServer()
     {
-        $endpoint = $this->createDpopEndpoint(new JsonMockResponse(['request_uri' => 'urn:example:request', 'expires_in' => 60], ['http_code' => 201]), null, new PrivateKeyJwt(new JWK(self::JWK), 'ES256'));
+        $endpoint = $this->createDpopEndpoint(new JsonMockResponse(['request_uri' => 'urn:example:request', 'expires_in' => 60], ['http_code' => 201]), null, new PrivateKeyJwt(new JWK(self::JWK), 'ES256', 60, null, new ConfiguredIssuer(self::ISSUER)));
 
         $endpoint->request(['response_type' => 'code'], [], 'https://as.example.com/par');
 
         $this->assertSame('https://as.example.com/par', $this->requests[0]['url']);
-        $this->assertSame(self::TOKEN_ENDPOINT, self::decodePayload(self::parseForm($this->requests[0]['options']['body'])['client_assertion'])['aud']);
+        $this->assertSame(self::ISSUER, self::decodePayload(self::parseForm($this->requests[0]['options']['body'])['client_assertion'])['aud']);
         $this->assertSame('https://as.example.com/par', self::decodePayload($this->sentHeader(0, 'DPoP'))['htu']);
+    }
+
+    /**
+     * The client authentication is given the token endpoint whatever endpoint is requested.
+     */
+    public function testTheClientAuthenticationIsGivenTheTokenEndpointWhateverIsRequested()
+    {
+        $clientAuthentication = $this->createMock(ClientAuthenticationInterface::class);
+        $clientAuthentication->expects($this->exactly(2))
+            ->method('authenticate')
+            ->with('client-id', self::TOKEN_ENDPOINT, $this->anything())
+            ->willReturnArgument(2);
+        $endpoint = new TokenEndpoint($this->createHttpClient(new JsonMockResponse(self::DEVICE_AUTHORIZATION), new JsonMockResponse(['request_uri' => 'urn:example:request', 'expires_in' => 60], ['http_code' => 201])), self::TOKEN_ENDPOINT, 'client-id', $clientAuthentication);
+
+        $endpoint->requestDeviceAuthorization(self::DEVICE_AUTHORIZATION_ENDPOINT);
+        $endpoint->request(['response_type' => 'code'], [], 'https://as.example.com/par');
+
+        $this->assertSame([self::DEVICE_AUTHORIZATION_ENDPOINT, 'https://as.example.com/par'], array_column($this->requests, 'url'));
     }
 
     public function testRequestCarriesNoProofWhenToldNotTo()

@@ -25,8 +25,9 @@ interface ClientAuthenticationFactoryInterface
     /**
      * @param string               $name    The name of the method, as the configuration writes it
      * @param array<string, mixed> $options The options of the method, as the configuration writes them
+     * @param ?string              $issuer  The "issuer" option of the client, the issuer identifier a client assertion names as its audience (RFC 10070)
      *
      * @throws InvalidArgumentException When an option is unknown or invalid, naming the method and the option
      */
-    public function create(string $name, array $options): ClientAuthenticationInterface;
+    public function create(string $name, array $options, ?string $issuer = null): ClientAuthenticationInterface;
 }
