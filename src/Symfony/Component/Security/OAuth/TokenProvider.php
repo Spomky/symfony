@@ -37,6 +37,8 @@ use Symfony\Contracts\HttpClient\Exception\ExceptionInterface as HttpClientExcep
  *
  * With a lock factory on a store every instance shares, one instance requests a new token while the others wait a bounded time for it.
  * Without one, or once the wait is over, each instance requests its own.
+ * With a RefreshTokenGrant, the others wait as long as the lock lives, and an instance that cannot get it throws a TokenRequestException rather than present the refresh token.
+ * The server may take a refresh token presented twice for a replay, and revoke the one it just issued (RFC 9700, Section 4.14.2).
  *
  * With a lock factory, a token enters its refresh window once 80% of its time in the pool has passed.
  * The instance that then gets the lock without waiting requests a new token, while the others return the kept one, as does that instance when the request fails.
@@ -132,7 +134,15 @@ final class TokenProvider implements TokenProviderInterface
         try {
             $item = $this->pool->getItem($key);
 
-            return self::read($item)[0] ?? $this->requestAndKeepToken($item);
+            if (null !== $kept = self::read($item)) {
+                return $kept[0];
+            }
+
+            if (!$acquired && $this->grant instanceof RefreshTokenGrant) {
+                throw self::createLockNotAcquiredException();
+            }
+
+            return $this->requestAndKeepToken($item);
         } finally {
             if ($acquired) {
                 $this->release($lock);
@@ -183,13 +193,14 @@ final class TokenProvider implements TokenProviderInterface
     }
 
     /**
-     * Waits a bounded time for the lock, and stops waiting once another instance has stored a token.
+     * Waits a bounded time for the lock, as long as the lock lives with a RefreshTokenGrant, and stops waiting once another instance has stored a token.
      *
      * A lock store that fails counts as a lock not acquired, the lock being there to save requests and not to get a token.
+     * With a RefreshTokenGrant, the lock protects the refresh token, so a lock store that fails throws.
      */
     private function acquire(LockInterface $lock, string $key): bool
     {
-        $deadline = microtime(true) + self::LOCK_WAIT;
+        $deadline = microtime(true) + ($this->grant instanceof RefreshTokenGrant ? self::LOCK_TTL : self::LOCK_WAIT);
 
         try {
             while (!$lock->acquire()) {
@@ -203,7 +214,11 @@ final class TokenProvider implements TokenProviderInterface
                     return false;
                 }
             }
-        } catch (LockExceptionInterface) {
+        } catch (LockExceptionInterface $e) {
+            if ($this->grant instanceof RefreshTokenGrant) {
+                throw self::createLockNotAcquiredException($e);
+            }
+
             return false;
         }
 
@@ -346,6 +361,14 @@ final class TokenProvider implements TokenProviderInterface
         $store?->saveRefreshToken($refreshToken);
 
         return new AccessToken($token->getToken(), $token->getTokenType(), $token->getExpiresAt(), $token->getScopes(), null, $token->getExtraParameters());
+    }
+
+    /**
+     * The exception that replaces the request of a RefreshTokenGrant made without its lock.
+     */
+    private static function createLockNotAcquiredException(?\Throwable $previous = null): TokenRequestException
+    {
+        return new TokenRequestException('The lock of the OAuth2 refresh token could not be acquired, so no token was requested.', null, null, $previous);
     }
 
     private function now(): int

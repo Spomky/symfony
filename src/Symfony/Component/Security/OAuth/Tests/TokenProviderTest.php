@@ -481,6 +481,110 @@ class TokenProviderTest extends TestCase
         $this->assertSame('access-1', $provider->getAccessToken()->getToken());
     }
 
+    public function testWaitsForTheLockOfARefreshTokenBeyondTheBoundedWaitThenPresentsTheOneSavedMeanwhile()
+    {
+        $store = new RefreshTokenStore('user-42', 'refresh-1');
+        $start = microtime(true);
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->atLeast(150))->method('acquire')->willReturnCallback(static function () use ($store, $start): bool {
+            if (microtime(true) - $start < 20.0) {
+                return false;
+            }
+
+            $store->saveRefreshToken('refresh-2');
+
+            return true;
+        });
+        $lock->expects($this->once())->method('release');
+        $pool = $this->createPool();
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', 3600, 'refresh-3')), new RefreshTokenGrant($store), $pool, $this->createLockFactory($lock), 60, $this->clock);
+
+        $token = $provider->getAccessToken();
+        $waited = microtime(true) - $start;
+
+        $this->assertSame('access-1', $token->getToken());
+        $this->assertSame(['refresh-2'], array_column($this->bodies, 'refresh_token'));
+        $this->assertSame(['refresh-2', 'refresh-3'], $store->saved);
+        $this->assertGreaterThanOrEqual(20.0, $waited);
+        $this->assertLessThan(20.2, $waited);
+        $this->assertCount(1, self::getKeptTokens($pool));
+    }
+
+    public function testThrowsRatherThanPresentARefreshTokenWithoutItsLock()
+    {
+        $store = new RefreshTokenStore('user-42', 'refresh-1');
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->atLeast(250))->method('acquire')->willReturn(false);
+        $lock->expects($this->never())->method('release');
+        $pool = $this->createPool();
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', 3600, 'refresh-2')), new RefreshTokenGrant($store), $pool, $this->createLockFactory($lock), 60, $this->clock);
+
+        $start = microtime(true);
+        try {
+            $provider->getAccessToken();
+            $this->fail('A refresh token was presented without its lock.');
+        } catch (TokenRequestException $e) {
+            $this->assertSame('The lock of the OAuth2 refresh token could not be acquired, so no token was requested.', $e->getMessage());
+            $this->assertNull($e->getError());
+            $this->assertNull($e->getPrevious());
+        }
+        $waited = microtime(true) - $start;
+
+        $this->assertSame(0, $this->requests);
+        $this->assertSame(0, $store->reads);
+        $this->assertSame([], $store->saved);
+        $this->assertSame([], self::getKeptTokens($pool));
+        $this->assertGreaterThanOrEqual(30.0, $waited);
+        $this->assertLessThan(30.2, $waited);
+    }
+
+    public function testALockStoreThatFailsPreventsPresentingARefreshToken()
+    {
+        $store = new RefreshTokenStore('user-42', 'refresh-1');
+        $failure = new LockAcquiringException('The lock store is down.');
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->once())->method('acquire')->willThrowException($failure);
+        $lock->expects($this->never())->method('release');
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', 3600, 'refresh-2')), new RefreshTokenGrant($store), $this->createPool(), $this->createLockFactory($lock), 60, $this->clock);
+
+        $start = microtime(true);
+        try {
+            $provider->getAccessToken();
+            $this->fail('A refresh token was presented without its lock.');
+        } catch (TokenRequestException $e) {
+            $this->assertSame('The lock of the OAuth2 refresh token could not be acquired, so no token was requested.', $e->getMessage());
+            $this->assertNull($e->getError());
+            $this->assertSame($failure, $e->getPrevious());
+        }
+
+        $this->assertSame(0.0, microtime(true) - $start);
+        $this->assertSame(0, $this->requests);
+        $this->assertSame(0, $store->reads);
+    }
+
+    public function testStopsWaitingForTheLockOfARefreshTokenOnceTheTokenIsInThePool()
+    {
+        $pool = $this->createPool();
+        $store = new RefreshTokenStore('user-42', 'refresh-1');
+        $other = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', 3600, 'refresh-2')), new RefreshTokenGrant($store), $pool, null, 60, $this->clock);
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->once())->method('acquire')->willReturnCallback(static function () use ($other): bool {
+            $other->getAccessToken();
+
+            return false;
+        });
+        $lock->expects($this->never())->method('release');
+        $provider = new TokenProvider($this->createEndpoint(), new RefreshTokenGrant($store), $pool, $this->createLockFactory($lock), 60, $this->clock);
+
+        $start = microtime(true);
+        $token = $provider->getAccessToken();
+
+        $this->assertSame('access-1', $token->getToken());
+        $this->assertSame(1, $this->requests);
+        $this->assertSame(['refresh-2'], $store->saved);
+        $this->assertLessThan(1.0, microtime(true) - $start);
+    }
+
     public function testReturnsTheKeptTokenBeforeItsRefreshWindowWithoutTakingTheLock()
     {
         $pool = $this->createPool();
