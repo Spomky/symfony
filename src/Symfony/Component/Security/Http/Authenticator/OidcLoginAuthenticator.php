@@ -36,6 +36,7 @@ use Symfony\Component\Security\Http\HttpUtils;
 use Symfony\Component\Security\Http\Oidc\OidcDiscovery;
 use Symfony\Component\Security\Http\SecurityRequestAttributes;
 use Symfony\Component\Security\OAuth\Dpop\DpopProofFactory;
+use Symfony\Component\Security\OAuth\RequestObject\RequestObjectFactory;
 use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 use Symfony\Contracts\HttpClient\Exception\ExceptionInterface as HttpClientExceptionInterface;
 
@@ -54,6 +55,11 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
     // that no configuration can weaken them; "max_age" is owned too, as sending it
     // obliges this client to check the "auth_time" claim of the resulting ID token
     private const MANAGED_PARAMS = ['response_type', 'client_id', 'redirect_uri', 'scope', 'state', 'nonce', 'code_challenge', 'code_challenge_method', 'max_age', 'dpop_jkt'];
+
+    /**
+     * The parameters that pass a request object, refused when the authenticator signs one (RFC 9101, Section 5).
+     */
+    private const REQUEST_OBJECT_PARAMS = ['request', 'request_uri'];
 
     private array $options;
 
@@ -88,6 +94,7 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
         private readonly ?ClockInterface $clock = null,
         private readonly ?EventDispatcherInterface $eventDispatcher = null,
         private readonly ?DpopProofFactory $dpopProofFactory = null,
+        private readonly ?RequestObjectFactory $requestObjectFactory = null,
     ) {
         $this->options = array_merge([
             'check_path' => '/oidc/callback',
@@ -98,6 +105,7 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
             'user_data_source' => 'userinfo',
             'user_identifier_claim' => 'sub',
             'pushed_authorization_requests' => false,
+            'request_object' => false,
         ], $options);
 
         if (!\in_array($this->options['pkce_method'], ['S256', 'plain'], true)) {
@@ -106,6 +114,14 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
 
         if ($managed = array_intersect_key($authorizationParams, array_flip(self::MANAGED_PARAMS))) {
             throw new \InvalidArgumentException(\sprintf('The authorization request parameter(s) "%s" are managed by the authenticator and cannot be set through $authorizationParams.', implode('", "', array_keys($managed))));
+        }
+
+        if ($this->options['request_object'] && null === $requestObjectFactory) {
+            throw new \InvalidArgumentException(\sprintf('The "request_object" option needs a "%s" to sign the authorization request with.', RequestObjectFactory::class));
+        }
+
+        if ($this->options['request_object'] && $reserved = array_intersect_key($authorizationParams, array_flip(self::REQUEST_OBJECT_PARAMS))) {
+            throw new \InvalidArgumentException(\sprintf('The authorization request parameter(s) "%s" cannot be set through $authorizationParams when the "request_object" option is set, since the authenticator signs the authorization request itself.', implode('", "', array_keys($reserved))));
         }
     }
 
@@ -172,6 +188,11 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
         $authorizationEndpoint = $this->discovery->getSecureEndpoint('authorization_endpoint');
         $redirectUri = $this->httpUtils->generateUri($request, $this->options['check_path']);
 
+        $signed = $this->options['request_object'] || true === ($this->discovery->getConfiguration()['require_signed_request_object'] ?? false);
+        if ($signed && null === $this->requestObjectFactory) {
+            throw new \LogicException('The OIDC provider requires a signed authorization request ("require_signed_request_object"), and the "oidc_login" authenticator has no key to sign it with. Set the "request_object" option of the firewall, or authenticate the client with "private_key_jwt".');
+        }
+
         $state = bin2hex(random_bytes(32));
         // 256 bits of entropy, base64url-encoded to 43 characters instead of the 64 a hex
         // encoding would take: the nonce travels to the provider and back inside the ID
@@ -219,6 +240,10 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
             }
         }
 
+        if ($signed && $reserved = array_intersect_key($extraParams, array_flip(self::REQUEST_OBJECT_PARAMS))) {
+            throw new \LogicException(\sprintf('The authorization request parameter(s) "%s" cannot be set through $authorizationParams nor by a listener of "%s" when the authorization request is signed.', implode('", "', array_keys($reserved)), OidcAuthorizationRequestEvent::class));
+        }
+
         $params += $extraParams;
 
         // applied after the event on purpose: a listener answering with "prompt=none", or
@@ -226,7 +251,13 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
         // no-op and leave the user looping through the provider
         $params = array_merge($params, $forcedParams);
 
-        if ($this->options['pushed_authorization_requests'] || true === ($this->discovery->getConfiguration()['require_pushed_authorization_requests'] ?? false)) {
+        $pushed = $this->options['pushed_authorization_requests'] || true === ($this->discovery->getConfiguration()['require_pushed_authorization_requests'] ?? false);
+
+        if ($signed) {
+            $params = $this->signAuthorizationRequest($params, $pushed);
+        }
+
+        if ($pushed) {
             $params = $this->pushAuthorizationRequest($params);
         }
 
@@ -671,5 +702,32 @@ final class OidcLoginAuthenticator extends AbstractAuthenticator implements Auth
         if (null === $this->signatureVerifier) {
             throw new \LogicException('The ID token signature must be verified for a public OIDC client, which authenticates with "none": without the check, only the TLS verification of the token request ties the ID token to the provider, which is too little for a client that has nothing but PKCE protecting its code exchange.');
         }
+    }
+
+    /**
+     * Signs the authorization request into a request object (RFC 9101).
+     *
+     * Without a push, "client_id", "response_type" and "scope" stay next to the request object (OIDC Core 1.0, Section 6.1). A push carries the request object alone (RFC 9126, Section 3).
+     *
+     * "max_age" becomes a JSON number.
+     *
+     * @param array<string, string> $params
+     *
+     * @return array<string, string>
+     */
+    private function signAuthorizationRequest(array $params, bool $pushed): array
+    {
+        $claims = $params;
+        if (isset($claims['max_age'])) {
+            $claims['max_age'] = (int) $claims['max_age'];
+        }
+
+        $requestObject = $this->requestObjectFactory->createRequestObject($this->clientId, $this->discovery->getIssuer(), $claims);
+
+        if ($pushed) {
+            return ['request' => $requestObject];
+        }
+
+        return array_intersect_key($params, array_flip(['response_type', 'client_id', 'scope'])) + ['request' => $requestObject];
     }
 }

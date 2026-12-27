@@ -5,6 +5,7 @@ CHANGELOG
 ---
 
  * Add the `pushed_authorization_requests` option to the `oidc_login` authenticator, pushing the authorization request to the provider (RFC 9126); the request is pushed anyway when the provider requires it
+ * Add the `request_object` option to the `oidc_login` authenticator, signing the authorization request into a request object (RFC 9101); the request is signed anyway when the provider requires it and a key is available
 
 8.2
 ---

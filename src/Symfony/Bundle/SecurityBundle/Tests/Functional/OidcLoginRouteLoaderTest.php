@@ -12,6 +12,7 @@
 namespace Symfony\Bundle\SecurityBundle\Tests\Functional;
 
 use Jose\Component\Core\JWK;
+use Jose\Component\Signature\Algorithm\ES256;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\Attributes\IgnoreDeprecations;
 use Symfony\Component\HttpClient\MockHttpClient;
@@ -324,6 +325,76 @@ class OidcLoginRouteLoaderTest extends AbstractWebTestCase
         $proof = json_decode(base64_decode(strtr(explode('.', substr($proofs[0], 6))[1], '-_', '+/')), true);
         $this->assertSame('POST', $proof['htm']);
         $this->assertSame('https://accounts.example.com/par', $proof['htu']);
+    }
+
+    public function testTheStartRouteSignsTheAuthorizationRequest()
+    {
+        $client = $this->createClient(['test_case' => 'OidcLoginRouteLoader', 'root_config' => 'config_oidc_jar.yml']);
+        $client->getContainer()->set(HttpClientInterface::class, new MockHttpClient($this->mockProvider([])));
+
+        $client->request('GET', '/oidc/start');
+
+        parse_str(parse_url($client->getResponse()->headers->get('Location'), \PHP_URL_QUERY), $query);
+        $this->assertSame(['response_type', 'client_id', 'scope', 'request'], array_keys($query));
+        $this->assertSame('code', $query['response_type']);
+        $this->assertSame('client_id', $query['client_id']);
+        $this->assertSame('openid', $query['scope']);
+        $claims = self::decodeRequestObject($query['request']);
+        $this->assertSame('client_id', $claims['iss']);
+        $this->assertSame('https://accounts.example.com', $claims['aud']);
+        $this->assertSame('http://localhost/oidc/callback', $claims['redirect_uri']);
+        $this->assertSame('S256', $claims['code_challenge_method']);
+        $this->assertNotEmpty($claims['state']);
+        $this->assertNotEmpty($claims['nonce']);
+    }
+
+    public function testTheSignedAuthorizationRequestIsPushedAloneWhenTheProviderRequiresAPush()
+    {
+        $client = $this->createClient(['test_case' => 'OidcLoginRouteLoader', 'root_config' => 'config_oidc_jar.yml']);
+        $pushed = [];
+        $client->getContainer()->set(HttpClientInterface::class, new MockHttpClient(static function (string $method, string $url, array $options) use (&$pushed): MockResponse {
+            if (str_contains($url, '/.well-known/openid-configuration')) {
+                return new JsonMockResponse([
+                    'issuer' => 'https://accounts.example.com',
+                    'authorization_endpoint' => 'https://accounts.example.com/authorize',
+                    'token_endpoint' => 'https://accounts.example.com/token',
+                    'pushed_authorization_request_endpoint' => 'https://accounts.example.com/par',
+                    'require_pushed_authorization_requests' => true,
+                    'userinfo_endpoint' => 'https://accounts.example.com/userinfo',
+                    'jwks_uri' => 'https://accounts.example.com/jwks',
+                ]);
+            }
+
+            if ('https://accounts.example.com/par' === $url) {
+                $pushed[] = $options;
+
+                return new JsonMockResponse(['request_uri' => 'urn:example:request', 'expires_in' => 60], ['http_code' => 201]);
+            }
+
+            throw new \LogicException(\sprintf('Unexpected request to "%s".', $url));
+        }));
+
+        $client->request('GET', '/oidc/start');
+
+        $this->assertSame('https://accounts.example.com/authorize?client_id=client_id&request_uri=urn%3Aexample%3Arequest', $client->getResponse()->headers->get('Location'));
+        $this->assertCount(1, $pushed);
+        parse_str($pushed[0]['body'], $body);
+        $this->assertSame(['client_id', 'request', 'client_assertion_type', 'client_assertion'], array_keys($body));
+        $claims = self::decodeRequestObject($body['request']);
+        $this->assertSame('https://accounts.example.com', $claims['aud']);
+        $this->assertSame('code', $claims['response_type']);
+        $this->assertSame('http://localhost/oidc/callback', $claims['redirect_uri']);
+    }
+
+    private static function decodeRequestObject(string $requestObject): array
+    {
+        [$header, $payload, $signature] = explode('.', $requestObject);
+        $decode = static fn (string $value): string => base64_decode(strtr($value, '-_', '+/'));
+
+        self::assertSame(['alg' => 'ES256', 'typ' => 'oauth-authz-req+jwt'], json_decode($decode($header), true));
+        self::assertTrue((new ES256())->verify(self::dpopKey()->toPublic(), $header.'.'.$payload, $decode($signature)));
+
+        return json_decode($decode($payload), true);
     }
 
     private static function dpopKey(): JWK

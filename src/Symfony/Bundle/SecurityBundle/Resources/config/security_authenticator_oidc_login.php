@@ -34,6 +34,7 @@ use Symfony\Component\Security\OAuth\ClientAuthentication\PrivateKeyJwt;
 use Symfony\Component\Security\OAuth\ClientAuthentication\SelfSignedTlsClientAuth;
 use Symfony\Component\Security\OAuth\ClientAuthentication\TlsClientAuth;
 use Symfony\Component\Security\OAuth\Dpop\DpopProofFactory;
+use Symfony\Component\Security\OAuth\RequestObject\RequestObjectFactory;
 
 return static function (ContainerConfigurator $container) {
     $container->services()
@@ -55,6 +56,8 @@ return static function (ContainerConfigurator $container) {
                 service('clock'),
                 abstract_arg('firewall event dispatcher'),
                 // replaced by the firewall proof factory, unless the firewall binds nothing to a key
+                null,
+                // replaced by the firewall request object factory, unless the firewall has no key to sign with
                 null,
             ])
 
@@ -154,6 +157,21 @@ return static function (ContainerConfigurator $container) {
             ])
 
         ->set('security.oauth2.dpop.signing_key', JWK::class)
+            ->abstract()
+            ->factory([JWK::class, 'createFromJson'])
+            ->args([
+                abstract_arg('JSON-encoded JWK'),
+            ])
+
+        ->set('security.oauth2.request_object.factory', RequestObjectFactory::class)
+            ->abstract()
+            ->args([
+                abstract_arg('request object signing key'),
+                abstract_arg('signature algorithm'),
+                service('clock'),
+            ])
+
+        ->set('security.oauth2.request_object.signing_key', JWK::class)
             ->abstract()
             ->factory([JWK::class, 'createFromJson'])
             ->args([

@@ -309,6 +309,27 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
                 ->defaultFalse()
                 ->info('Whether to push the authorization request to the provider (RFC 9126), the browser then carrying only the "request_uri" the provider answers with. The request is pushed anyway when the provider announces "require_pushed_authorization_requests".')
             ->end()
+            ->arrayNode('request_object')
+                ->info('Sign the authorization request into a request object (RFC 9101). It is signed anyway when the provider announces "require_signed_request_object" and a key is available.')
+                ->example(['key' => '%env(OIDC_REQUEST_OBJECT_KEY)%', 'algorithm' => 'PS256'])
+                ->beforeNormalization()
+                    ->ifString()
+                    ->then(static fn (string $v): array => ['key' => $v])
+                ->end()
+                ->canBeEnabled()
+                ->children()
+                    ->scalarNode('key')
+                        ->defaultNull()
+                        ->cannotBeEmpty()
+                        ->info('The private key the request object is signed with, as a JSON-encoded JWK. Defaults to the key of "client_authentication.private_key_jwt".')
+                    ->end()
+                    ->enumNode('algorithm')
+                        ->values(['ES256', 'ES384', 'ES512', 'PS256', 'PS384', 'PS512', 'RS256', 'RS384', 'RS512'])
+                        ->defaultNull()
+                        ->info('The algorithm the request object is signed with. Defaults to the one of "client_authentication.private_key_jwt" when its key is used, and to "ES256" otherwise. It is not checked against the "request_object_signing_alg_values_supported" of the provider.')
+                    ->end()
+                ->end()
+            ->end()
             ->integerNode('max_age')
                 ->min(0)
                 ->info('Maximum elapsed seconds since the end-user authentication, sent as the "max_age" authorization parameter; the ID token must then carry an "auth_time" claim, which is checked against this value, "allowed_time_drift" included.')
@@ -386,6 +407,14 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
             ->validate()
                 ->ifTrue(static fn ($v): bool => isset($v['client_authentication']['none']) && !$v['pkce']['enabled'])
                 ->thenInvalid('The OIDC "pkce.enabled" option cannot be false for a public client, declared by "client_authentication.none": a public client sends no secret, so PKCE is the only thing binding the authorization code to it.')
+            ->end()
+            ->validate()
+                ->ifTrue(static fn ($v): bool => $v['request_object']['enabled'] && null === $v['request_object']['key'] && !isset($v['client_authentication']['private_key_jwt']))
+                ->thenInvalid('The OIDC "request_object" option needs a key. Set "request_object.key", or authenticate the client with "client_authentication.private_key_jwt", whose key it then takes.')
+            ->end()
+            ->validate()
+                ->ifTrue(static fn ($v): bool => $v['request_object']['enabled'] && array_intersect_key($v['authorization_params'], array_flip(['request', 'request_uri'])))
+                ->thenInvalid('The OIDC "authorization_params" option cannot set "request" nor "request_uri" while "request_object" is enabled. The authenticator signs the authorization request itself.')
             ->end()
             ->validate()
                 ->ifTrue(static fn ($v): bool => isset($v['client_authentication']['none']) && !$v['id_token_signature']['required'])
@@ -585,6 +614,18 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
             $dpopProofFactory = new Reference($dpopProofFactoryId);
         }
 
+        $requestObjectFactory = null;
+        $requestObjectKey = $config['request_object']['key'] ?? $config['client_authentication']['private_key_jwt']['key'] ?? null;
+        if (null !== $requestObjectKey) {
+            $requestObjectFactoryId = 'security.authenticator.oidc_login.request_object.'.$firewallName;
+            $container
+                ->setDefinition($requestObjectFactoryId, new ChildDefinition('security.oauth2.request_object.factory'))
+                ->replaceArgument(0, (new ChildDefinition('security.oauth2.request_object.signing_key'))->replaceArgument(0, $requestObjectKey))
+                ->replaceArgument(1, $config['request_object']['algorithm'] ?? (null === $config['request_object']['key'] ? $config['client_authentication']['private_key_jwt']['algorithm'] : 'ES256'))
+            ;
+            $requestObjectFactory = new Reference($requestObjectFactoryId);
+        }
+
         $oidcClientId = 'security.authenticator.oidc_login.client.'.$firewallName;
         $container
             ->setDefinition($oidcClientId, new ChildDefinition('security.authenticator.oidc_login.client'))
@@ -633,6 +674,7 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
         $options['pkce_enabled'] = $config['pkce']['enabled'];
         $options['pkce_method'] = $config['pkce']['method'];
         $options['pushed_authorization_requests'] = $config['pushed_authorization_requests'];
+        $options['request_object'] = $config['request_object']['enabled'];
         if (isset($config['max_age'])) {
             $options['max_age'] = $config['max_age'];
         }
@@ -651,6 +693,7 @@ class OidcLoginFactory extends AbstractFactory implements FirewallListenerFactor
             ->replaceArgument(10, $signatureVerifier)
             ->replaceArgument(12, new Reference('security.event_dispatcher.'.$firewallName))
             ->replaceArgument(13, $dpopProofFactory)
+            ->replaceArgument(14, $requestObjectFactory)
         ;
 
         if ($config['enable_end_session']) {

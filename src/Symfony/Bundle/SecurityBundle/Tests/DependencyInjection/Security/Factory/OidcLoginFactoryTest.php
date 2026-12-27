@@ -1910,6 +1910,248 @@ class OidcLoginFactoryTest extends TestCase
         $this->processConfig($config, new OidcLoginFactory());
     }
 
+    #[DataProvider('provideRequestObjectShapesTakingThePrivateKeyJwtKey')]
+    public function testTheRequestObjectTakesTheKeyAndTheAlgorithmOfPrivateKeyJwt(mixed $requestObject)
+    {
+        $container = new ContainerBuilder();
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => ['private_key_jwt' => ['key' => self::SIGNING_KEY, 'algorithm' => 'ES256']],
+            'request_object' => $requestObject,
+        ];
+
+        $factory = new OidcLoginFactory();
+        $factory->createAuthenticator($container, 'main', $this->processConfig($config, $factory), 'userprovider');
+
+        $requestObjectFactory = $container->getDefinition('security.authenticator.oidc_login.request_object.main');
+        $this->assertSame('security.oauth2.request_object.factory', $requestObjectFactory->getParent());
+        $this->assertSame('security.oauth2.request_object.signing_key', $requestObjectFactory->getArgument(0)->getParent());
+        $this->assertSame(self::SIGNING_KEY, $requestObjectFactory->getArgument(0)->getArgument(0));
+        $this->assertSame('ES256', $requestObjectFactory->getArgument(1));
+        $authenticator = $container->getDefinition('security.authenticator.oidc_login.main');
+        $this->assertEquals(new Reference('security.authenticator.oidc_login.request_object.main'), $authenticator->getArgument(14));
+        $this->assertTrue($authenticator->getArgument(8)['request_object']);
+    }
+
+    public static function provideRequestObjectShapesTakingThePrivateKeyJwtKey(): iterable
+    {
+        yield 'true' => [true];
+        yield 'null' => [null];
+        yield 'an empty mapping' => [[]];
+        yield 'enabled' => [['enabled' => true]];
+    }
+
+    #[DataProvider('provideRequestObjectShapesWithAKey')]
+    public function testTheRequestObjectIsSignedWithTheKeyItIsGiven(array|string $requestObject, string $expectedAlgorithm)
+    {
+        $container = new ContainerBuilder();
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => ['private_key_jwt' => ['key' => '{"kty":"RSA"}', 'algorithm' => 'RS256']],
+            'request_object' => $requestObject,
+        ];
+
+        $factory = new OidcLoginFactory();
+        $factory->createAuthenticator($container, 'main', $this->processConfig($config, $factory), 'userprovider');
+
+        $requestObjectFactory = $container->getDefinition('security.authenticator.oidc_login.request_object.main');
+        $this->assertSame(self::SIGNING_KEY, $requestObjectFactory->getArgument(0)->getArgument(0));
+        $this->assertSame($expectedAlgorithm, $requestObjectFactory->getArgument(1));
+        $this->assertTrue($container->getDefinition('security.authenticator.oidc_login.main')->getArgument(8)['request_object']);
+    }
+
+    public static function provideRequestObjectShapesWithAKey(): iterable
+    {
+        yield 'the key alone' => [self::SIGNING_KEY, 'ES256'];
+        yield 'a mapping with the key alone' => [['key' => self::SIGNING_KEY], 'ES256'];
+        yield 'a mapping with the key and the algorithm' => [['key' => self::SIGNING_KEY, 'algorithm' => 'ES384'], 'ES384'];
+    }
+
+    #[DataProvider('provideClientsWithoutPrivateKeyJwt')]
+    public function testTheRequestObjectKeyDoesNotNeedPrivateKeyJwt(array $client)
+    {
+        $container = new ContainerBuilder();
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'request_object' => self::SIGNING_KEY,
+        ] + $client;
+
+        $factory = new OidcLoginFactory();
+        $factory->createAuthenticator($container, 'main', $this->processConfig($config, $factory), 'userprovider');
+
+        $requestObjectFactory = $container->getDefinition('security.authenticator.oidc_login.request_object.main');
+        $this->assertSame(self::SIGNING_KEY, $requestObjectFactory->getArgument(0)->getArgument(0));
+        $this->assertSame('ES256', $requestObjectFactory->getArgument(1));
+        $this->assertTrue($container->getDefinition('security.authenticator.oidc_login.main')->getArgument(8)['request_object']);
+    }
+
+    public static function provideClientsWithoutPrivateKeyJwt(): iterable
+    {
+        yield 'tls_client_auth' => [['client_certificate' => '/certs/client.pem', 'client_authentication' => ['tls_client_auth' => true]]];
+        yield 'client_secret_basic' => [['client_authentication' => ['client_secret_basic' => 'my-client-secret']]];
+    }
+
+    public function testTheRequestObjectMayTakeTheKeyOfPrivateKeyJwtWithAnotherAlgorithm()
+    {
+        $container = new ContainerBuilder();
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => ['private_key_jwt' => self::SIGNING_KEY],
+            'request_object' => ['algorithm' => 'PS256'],
+        ];
+
+        $factory = new OidcLoginFactory();
+        $factory->createAuthenticator($container, 'main', $this->processConfig($config, $factory), 'userprovider');
+
+        $requestObjectFactory = $container->getDefinition('security.authenticator.oidc_login.request_object.main');
+        $this->assertSame(self::SIGNING_KEY, $requestObjectFactory->getArgument(0)->getArgument(0));
+        $this->assertSame('PS256', $requestObjectFactory->getArgument(1));
+    }
+
+    #[DataProvider('provideConfigurationsWithoutTheRequestObject')]
+    public function testThePrivateKeyJwtKeyIsReadyToSignWhenTheProviderRequiresIt(array $config)
+    {
+        $container = new ContainerBuilder();
+        $config += [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => ['private_key_jwt' => self::SIGNING_KEY],
+        ];
+
+        $factory = new OidcLoginFactory();
+        $factory->createAuthenticator($container, 'main', $this->processConfig($config, $factory), 'userprovider');
+
+        $requestObjectFactory = $container->getDefinition('security.authenticator.oidc_login.request_object.main');
+        $this->assertSame(self::SIGNING_KEY, $requestObjectFactory->getArgument(0)->getArgument(0));
+        $this->assertSame('RS256', $requestObjectFactory->getArgument(1));
+        $authenticator = $container->getDefinition('security.authenticator.oidc_login.main');
+        $this->assertEquals(new Reference('security.authenticator.oidc_login.request_object.main'), $authenticator->getArgument(14));
+        $this->assertFalse($authenticator->getArgument(8)['request_object']);
+    }
+
+    public static function provideConfigurationsWithoutTheRequestObject(): iterable
+    {
+        yield 'no request_object' => [[]];
+        yield 'request_object set to false' => [['request_object' => false]];
+    }
+
+    public function testADisabledRequestObjectKeepsItsKeyReadyToSignWhenTheProviderRequiresIt()
+    {
+        $container = new ContainerBuilder();
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => ['client_secret_basic' => 'a-secret'],
+            'request_object' => ['enabled' => false, 'key' => self::SIGNING_KEY],
+        ];
+
+        $factory = new OidcLoginFactory();
+        $factory->createAuthenticator($container, 'main', $this->processConfig($config, $factory), 'userprovider');
+
+        $requestObjectFactory = $container->getDefinition('security.authenticator.oidc_login.request_object.main');
+        $this->assertSame(self::SIGNING_KEY, $requestObjectFactory->getArgument(0)->getArgument(0));
+        $this->assertSame('ES256', $requestObjectFactory->getArgument(1));
+        $this->assertFalse($container->getDefinition('security.authenticator.oidc_login.main')->getArgument(8)['request_object']);
+    }
+
+    public function testNoRequestObjectFactoryIsWiredWithoutAKey()
+    {
+        $container = new ContainerBuilder();
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => ['client_secret_basic' => 'a-secret'],
+        ];
+
+        $factory = new OidcLoginFactory();
+        $factory->createAuthenticator($container, 'main', $this->processConfig($config, $factory), 'userprovider');
+
+        $this->assertFalse($container->hasDefinition('security.authenticator.oidc_login.request_object.main'));
+        $authenticator = $container->getDefinition('security.authenticator.oidc_login.main');
+        $this->assertNull($authenticator->getArgument(14));
+        $this->assertFalse($authenticator->getArgument(8)['request_object']);
+    }
+
+    #[DataProvider('provideClientAuthenticationsWithoutAKey')]
+    public function testTheRequestObjectRefusesToBeEnabledWithoutAKey(array|string $clientAuthentication)
+    {
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => $clientAuthentication,
+            'request_object' => true,
+        ];
+
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage('The OIDC "request_object" option needs a key. Set "request_object.key", or authenticate the client with "client_authentication.private_key_jwt", whose key it then takes.');
+
+        $this->processConfig($config, new OidcLoginFactory());
+    }
+
+    public static function provideClientAuthenticationsWithoutAKey(): iterable
+    {
+        yield 'client_secret_basic' => [['client_secret_basic' => 'a-secret']];
+        yield 'client_secret_jwt' => [['client_secret_jwt' => 'a-client-secret-of-thirty-two-by']];
+        yield 'a service' => ['app.client_authentication'];
+    }
+
+    #[DataProvider('provideRequestObjectParams')]
+    public function testTheAuthorizationParamsCannotPassARequestObjectWhileTheRequestObjectIsEnabled(string $param)
+    {
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => ['private_key_jwt' => self::SIGNING_KEY],
+            'request_object' => true,
+            'authorization_params' => [$param => 'a-value'],
+        ];
+
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage('The OIDC "authorization_params" option cannot set "request" nor "request_uri" while "request_object" is enabled. The authenticator signs the authorization request itself.');
+
+        $this->processConfig($config, new OidcLoginFactory());
+    }
+
+    #[DataProvider('provideRequestObjectParams')]
+    public function testTheAuthorizationParamsMayPassARequestObjectWhileTheRequestObjectIsDisabled(string $param)
+    {
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => ['private_key_jwt' => self::SIGNING_KEY],
+            'authorization_params' => [$param => 'a-value'],
+        ];
+
+        $finalized = $this->processConfig($config, new OidcLoginFactory());
+
+        $this->assertSame([$param => 'a-value'], $finalized['authorization_params']);
+    }
+
+    public static function provideRequestObjectParams(): iterable
+    {
+        yield 'by value' => ['request'];
+        yield 'by reference' => ['request_uri'];
+    }
+
+    public function testTheRequestObjectNodeRefusesAMacAlgorithm()
+    {
+        $config = [
+            'provider_uri' => 'https://provider.example.com',
+            'client_id' => 'my-client-id',
+            'client_authentication' => ['client_secret_basic' => 'a-secret'],
+            'request_object' => ['key' => self::SIGNING_KEY, 'algorithm' => 'HS256'],
+        ];
+
+        $this->expectException(InvalidConfigurationException::class);
+        $this->expectExceptionMessage('The value "HS256" is not allowed for path "oidc-login.request_object.algorithm".');
+
+        $this->processConfig($config, new OidcLoginFactory());
+    }
+
     private function processConfig(array $config, OidcLoginFactory $factory): array
     {
         $nodeDefinition = new ArrayNodeDefinition('oidc-login');

@@ -8,6 +8,7 @@ CHANGELOG
  * Deprecate `ClientAuthenticationInterface`, `ClientSecretBasic`, `ClientSecretPost`, `ClientSecretJwt`, `PrivateKeyJwt`, `NoClientAuthentication`, `TlsClientAuth`, `SelfSignedTlsClientAuth` and `DpopProofFactory` from the `OAuth2` namespace, use their counterparts from the `symfony/security-oauth` package instead
  * Make `OidcDiscovery` implement `IssuerProviderInterface`
  * Push the authorization request of `OidcLoginAuthenticator` to the provider (RFC 9126) when its `pushed_authorization_requests` option is set, or when the provider announces `require_pushed_authorization_requests`
+ * Add a `$requestObjectFactory` argument to `OidcLoginAuthenticator`, signing the authorization request into a request object (RFC 9101) when its `request_object` option is set, or when the provider announces `require_signed_request_object`
 
 8.2
 ---

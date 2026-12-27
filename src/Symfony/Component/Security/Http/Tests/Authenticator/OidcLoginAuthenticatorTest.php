@@ -58,6 +58,7 @@ use Symfony\Component\Security\Http\HttpUtils;
 use Symfony\Component\Security\Http\Oidc\OidcDiscovery;
 use Symfony\Component\Security\Http\SecurityRequestAttributes;
 use Symfony\Component\Security\OAuth\Dpop\DpopProofFactory;
+use Symfony\Component\Security\OAuth\RequestObject\RequestObjectFactory;
 use Symfony\Contracts\EventDispatcher\EventDispatcherInterface;
 use Symfony\Contracts\HttpClient\ResponseInterface;
 
@@ -2301,6 +2302,221 @@ class OidcLoginAuthenticatorTest extends TestCase
         yield 'the provider cannot be reached' => [static fn () => new TransportException('Connection refused'), 'The OIDC pushed authorization request failed: "Connection refused"'];
     }
 
+    public function testStartSignsTheAuthorizationRequestWhenConfiguredTo()
+    {
+        $this->discovery = $this->createDiscoveryWithIssuer();
+        $request = $this->createRequestWithSession('/protected');
+
+        $params = $this->parseAuthorizationParams($this->createAuthenticator(['request_object' => true], authorizationParams: ['ui_locales' => 'fr'], requestObjectFactory: self::createRequestObjectFactory())->start($request));
+
+        $this->assertSame(['response_type', 'client_id', 'scope', 'request'], array_keys($params));
+        $this->assertSame('code', $params['response_type']);
+        $this->assertSame('test-client-id', $params['client_id']);
+        $this->assertSame('openid', $params['scope']);
+        $claims = self::decodeRequestObject($params['request']);
+        $this->assertSame('test-client-id', $claims['iss']);
+        $this->assertSame('https://provider.example.com', $claims['aud']);
+        $this->assertSame('code', $claims['response_type']);
+        $this->assertSame('test-client-id', $claims['client_id']);
+        $this->assertSame('openid', $claims['scope']);
+        $this->assertSame('http://localhost/oidc/callback', $claims['redirect_uri']);
+        $this->assertSame('S256', $claims['code_challenge_method']);
+        $this->assertSame('fr', $claims['ui_locales']);
+        $attempt = $request->getSession()->get('_security.oidc_login.main.attempt.'.$claims['state']);
+        $this->assertSame($claims['nonce'], $attempt['nonce']);
+        $this->assertSame($claims['redirect_uri'], $attempt['redirect_uri']);
+        $this->assertSame($claims['code_challenge'], rtrim(strtr(base64_encode(hash('sha256', $attempt['code_verifier'], true)), '+/', '-_'), '='));
+    }
+
+    public function testStartPushesTheSignedAuthorizationRequestAlone()
+    {
+        $this->discovery = $this->createDiscoveryWithIssuer();
+        $pushed = null;
+        $this->oidcClient->expects($this->once())
+            ->method('request')
+            ->with('pushed_authorization_request_endpoint', $this->callback(static function (array $body) use (&$pushed): bool {
+                $pushed = $body;
+
+                return true;
+            }))
+            ->willReturn(self::createPushedAuthorizationResponse(['request_uri' => 'urn:example:request', 'expires_in' => 60]));
+        $request = $this->createRequestWithSession('/protected');
+
+        $params = $this->parseAuthorizationParams($this->createAuthenticator(['request_object' => true, 'pushed_authorization_requests' => true], requestObjectFactory: self::createRequestObjectFactory())->start($request));
+
+        $this->assertSame(['client_id' => 'test-client-id', 'request_uri' => 'urn:example:request'], $params);
+        $this->assertSame(['request'], array_keys($pushed));
+        $claims = self::decodeRequestObject($pushed['request']);
+        $this->assertSame('https://provider.example.com', $claims['aud']);
+        $this->assertSame('code', $claims['response_type']);
+        $this->assertSame('test-client-id', $claims['client_id']);
+        $this->assertSame('openid', $claims['scope']);
+        $this->assertSame('http://localhost/oidc/callback', $claims['redirect_uri']);
+        $this->assertSame($claims['nonce'], $request->getSession()->get('_security.oidc_login.main.attempt.'.$claims['state'])['nonce']);
+    }
+
+    public function testStartSignsTheAuthorizationRequestWhenTheProviderRequiresIt()
+    {
+        $this->discovery = $this->createDiscoveryWithIssuer(['require_signed_request_object' => true]);
+
+        $params = $this->parseAuthorizationParams($this->createAuthenticator(requestObjectFactory: self::createRequestObjectFactory())->start($this->createRequestWithSession('/protected')));
+
+        $this->assertSame(['response_type', 'client_id', 'scope', 'request'], array_keys($params));
+        $this->assertSame('http://localhost/oidc/callback', self::decodeRequestObject($params['request'])['redirect_uri']);
+    }
+
+    public function testStartFailsWhenTheProviderRequiresASignedAuthorizationRequestAndNoKeyIsGiven()
+    {
+        $this->discovery = $this->createDiscoveryWithIssuer(['require_signed_request_object' => true]);
+        $request = $this->createRequestWithSession('/protected');
+
+        try {
+            $this->createAuthenticator()->start($request);
+            $this->fail('Expected a "LogicException" to be thrown.');
+        } catch (\LogicException $e) {
+            $this->assertSame('The OIDC provider requires a signed authorization request ("require_signed_request_object"), and the "oidc_login" authenticator has no key to sign it with. Set the "request_object" option of the firewall, or authenticate the client with "private_key_jwt".', $e->getMessage());
+        }
+
+        $this->assertSame([], $request->getSession()->all());
+    }
+
+    public function testStartSendsAnUnsignedAuthorizationRequestWhenNothingAsksForASignature()
+    {
+        $params = $this->parseAuthorizationParams($this->createAuthenticator(authorizationParams: ['request_uri' => 'https://client.example.com/request.jwt'], requestObjectFactory: self::createRequestObjectFactory())->start($this->createRequestWithSession('/protected')));
+
+        $this->assertArrayNotHasKey('request', $params);
+        $this->assertSame('https://client.example.com/request.jwt', $params['request_uri']);
+        $this->assertSame('http://localhost/oidc/callback', $params['redirect_uri']);
+        $this->assertNotEmpty($params['state']);
+    }
+
+    public function testStartIgnoresARequirementThatIsNotABoolean()
+    {
+        $this->discovery = $this->createDiscoveryWithIssuer(['require_signed_request_object' => 'true']);
+
+        $params = $this->parseAuthorizationParams($this->createAuthenticator(requestObjectFactory: self::createRequestObjectFactory())->start($this->createRequestWithSession('/protected')));
+
+        $this->assertArrayNotHasKey('request', $params);
+        $this->assertSame('http://localhost/oidc/callback', $params['redirect_uri']);
+    }
+
+    public function testTheParamsOfAListenerAreSignedIntoTheRequestObject()
+    {
+        $this->discovery = $this->createDiscoveryWithIssuer();
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addListener(OidcAuthorizationRequestEvent::class, static function (OidcAuthorizationRequestEvent $event) {
+            $event->setParam('login_hint', 'user@example.com');
+        });
+
+        $params = $this->parseAuthorizationParams($this->createAuthenticator(['request_object' => true], eventDispatcher: $dispatcher, requestObjectFactory: self::createRequestObjectFactory())->start($this->createRequestWithSession('/protected')));
+
+        $this->assertArrayNotHasKey('login_hint', $params);
+        $this->assertSame('user@example.com', self::decodeRequestObject($params['request'])['login_hint']);
+    }
+
+    public function testReAuthenticationSignsTheParametersItForces()
+    {
+        $this->discovery = $this->createDiscoveryWithIssuer();
+
+        $params = $this->startReAuthentication($this->createAuthenticator(['request_object' => true], requestObjectFactory: self::createRequestObjectFactory()), 'previous.id.token');
+
+        $this->assertArrayNotHasKey('prompt', $params);
+        $claims = self::decodeRequestObject($params['request']);
+        $this->assertSame('login', $claims['prompt']);
+        $this->assertSame('previous.id.token', $claims['id_token_hint']);
+    }
+
+    public function testTheMaxAgeIsAJsonNumberInTheRequestObject()
+    {
+        $this->discovery = $this->createDiscoveryWithIssuer();
+
+        $params = $this->parseAuthorizationParams($this->createAuthenticator(['request_object' => true, 'max_age' => 3600], requestObjectFactory: self::createRequestObjectFactory())->start($this->createRequestWithSession('/protected')));
+
+        $this->assertSame(3600, self::decodeRequestObject($params['request'])['max_age']);
+    }
+
+    public function testTheRequestObjectOptionNeedsAFactory()
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage('The "request_object" option needs a "Symfony\Component\Security\OAuth\RequestObject\RequestObjectFactory" to sign the authorization request with.');
+
+        $this->createAuthenticator(['request_object' => true]);
+    }
+
+    #[DataProvider('provideRequestObjectParams')]
+    public function testTheAuthorizationParamsCannotPassARequestObjectWhenTheRequestObjectOptionIsSet(string $param)
+    {
+        $this->expectException(\InvalidArgumentException::class);
+        $this->expectExceptionMessage(\sprintf('The authorization request parameter(s) "%s" cannot be set through $authorizationParams when the "request_object" option is set', $param));
+
+        $this->createAuthenticator(['request_object' => true], authorizationParams: [$param => 'a-value'], requestObjectFactory: self::createRequestObjectFactory());
+    }
+
+    #[DataProvider('provideRequestObjectParams')]
+    public function testTheAuthorizationParamsCannotPassARequestObjectWhenTheProviderRequiresASignature(string $param)
+    {
+        $this->discovery = $this->createDiscoveryWithIssuer(['require_signed_request_object' => true]);
+        $authenticator = $this->createAuthenticator(authorizationParams: [$param => 'a-value'], requestObjectFactory: self::createRequestObjectFactory());
+
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage(\sprintf('The authorization request parameter(s) "%s" cannot be set through $authorizationParams nor by a listener of "%s" when the authorization request is signed.', $param, OidcAuthorizationRequestEvent::class));
+
+        $authenticator->start($this->createRequestWithSession('/protected'));
+    }
+
+    #[DataProvider('provideRequestObjectParams')]
+    public function testAListenerCannotPassARequestObjectWhenTheAuthorizationRequestIsSigned(string $param)
+    {
+        $this->discovery = $this->createDiscoveryWithIssuer();
+        $dispatcher = new EventDispatcher();
+        $dispatcher->addListener(OidcAuthorizationRequestEvent::class, static function (OidcAuthorizationRequestEvent $event) use ($param) {
+            $event->setParam($param, 'a-value');
+        });
+        $authenticator = $this->createAuthenticator(['request_object' => true], eventDispatcher: $dispatcher, requestObjectFactory: self::createRequestObjectFactory());
+
+        $this->expectException(\LogicException::class);
+        $this->expectExceptionMessage(\sprintf('The authorization request parameter(s) "%s" cannot be set through $authorizationParams nor by a listener of "%s" when the authorization request is signed.', $param, OidcAuthorizationRequestEvent::class));
+
+        $authenticator->start($this->createRequestWithSession('/protected'));
+    }
+
+    public static function provideRequestObjectParams(): iterable
+    {
+        yield 'by value' => ['request'];
+        yield 'by reference' => ['request_uri'];
+    }
+
+    private function createDiscoveryWithIssuer(array $configuration = []): OidcDiscovery
+    {
+        return new OidcDiscovery(
+            new MockHttpClient(static fn (): MockResponse => new JsonMockResponse($configuration + [
+                'issuer' => 'https://provider.example.com',
+                'authorization_endpoint' => 'https://provider.example.com/authorize',
+                'token_endpoint' => 'https://provider.example.com/token',
+                'pushed_authorization_request_endpoint' => 'https://provider.example.com/par',
+            ])),
+            new ArrayAdapter(),
+            '.well-known/openid-configuration',
+            'https://provider.example.com',
+        );
+    }
+
+    private static function createRequestObjectFactory(): RequestObjectFactory
+    {
+        return new RequestObjectFactory(new JWK(self::DPOP_JWK), 'ES256', new MockClock('2026-12-27 10:00:00'));
+    }
+
+    private static function decodeRequestObject(string $requestObject): array
+    {
+        [$header, $payload, $signature] = explode('.', $requestObject);
+        $decode = static fn (string $value): string => base64_decode(strtr($value, '-_', '+/'));
+
+        self::assertSame(['alg' => 'ES256', 'typ' => 'oauth-authz-req+jwt'], json_decode($decode($header), true));
+        self::assertTrue((new ES256())->verify(new JWK(array_diff_key(self::DPOP_JWK, ['d' => null])), $header.'.'.$payload, $decode($signature)));
+
+        return json_decode($decode($payload), true);
+    }
+
     private static function createPushedAuthorizationResponse(array $body, int $statusCode = 201): ResponseInterface
     {
         return (new MockHttpClient(new JsonMockResponse($body, ['http_code' => $statusCode])))->request('POST', 'https://provider.example.com/par');
@@ -2314,7 +2530,7 @@ class OidcLoginAuthenticatorTest extends TestCase
         return $request;
     }
 
-    private function createAuthenticator(array $options = [], ?UserProviderInterface $userProvider = null, array $authorizationParams = [], ?OidcSignatureVerifier $signatureVerifier = null, ?ClockInterface $clock = null, ?EventDispatcherInterface $eventDispatcher = null, ?DpopProofFactory $dpopProofFactory = null): OidcLoginAuthenticator
+    private function createAuthenticator(array $options = [], ?UserProviderInterface $userProvider = null, array $authorizationParams = [], ?OidcSignatureVerifier $signatureVerifier = null, ?ClockInterface $clock = null, ?EventDispatcherInterface $eventDispatcher = null, ?DpopProofFactory $dpopProofFactory = null, ?RequestObjectFactory $requestObjectFactory = null): OidcLoginAuthenticator
     {
         return new OidcLoginAuthenticator(
             new HttpUtils(),
@@ -2331,6 +2547,7 @@ class OidcLoginAuthenticatorTest extends TestCase
             $clock,
             $eventDispatcher,
             $dpopProofFactory,
+            $requestObjectFactory,
         );
     }
 }
