@@ -510,14 +510,14 @@ class TokenProviderTest extends TestCase
         $this->assertCount(1, self::getKeptTokens($pool));
     }
 
-    public function testThrowsRatherThanPresentARefreshTokenWithoutItsLock()
+    #[DataProvider('providePaths')]
+    public function testThrowsRatherThanPresentARefreshTokenWithoutItsLock(bool $withPool)
     {
         $store = new RefreshTokenStore('user-42', 'refresh-1');
         $lock = $this->createMock(SharedLockInterface::class);
         $lock->expects($this->atLeast(250))->method('acquire')->willReturn(false);
         $lock->expects($this->never())->method('release');
-        $pool = $this->createPool();
-        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', 3600, 'refresh-2')), new RefreshTokenGrant($store), $pool, $this->createLockFactory($lock), 60, $this->clock);
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', 3600, 'refresh-2')), new RefreshTokenGrant($store), $withPool ? $this->createPool() : null, $this->createLockFactory($lock), 60, $this->clock);
 
         $start = microtime(true);
         try {
@@ -533,19 +533,19 @@ class TokenProviderTest extends TestCase
         $this->assertSame(0, $this->requests);
         $this->assertSame(0, $store->reads);
         $this->assertSame([], $store->saved);
-        $this->assertSame([], self::getKeptTokens($pool));
         $this->assertGreaterThanOrEqual(30.0, $waited);
         $this->assertLessThan(30.2, $waited);
     }
 
-    public function testALockStoreThatFailsPreventsPresentingARefreshToken()
+    #[DataProvider('providePaths')]
+    public function testALockStoreThatFailsPreventsPresentingARefreshToken(bool $withPool)
     {
         $store = new RefreshTokenStore('user-42', 'refresh-1');
         $failure = new LockAcquiringException('The lock store is down.');
         $lock = $this->createMock(SharedLockInterface::class);
         $lock->expects($this->once())->method('acquire')->willThrowException($failure);
         $lock->expects($this->never())->method('release');
-        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', 3600, 'refresh-2')), new RefreshTokenGrant($store), $this->createPool(), $this->createLockFactory($lock), 60, $this->clock);
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', 3600, 'refresh-2')), new RefreshTokenGrant($store), $withPool ? $this->createPool() : null, $this->createLockFactory($lock), 60, $this->clock);
 
         $start = microtime(true);
         try {
@@ -562,11 +562,53 @@ class TokenProviderTest extends TestCase
         $this->assertSame(0, $store->reads);
     }
 
+    #[DataProvider('providePaths')]
+    public function testRequiresALockFactoryToPresentARefreshToken(bool $withPool)
+    {
+        $this->expectException(InvalidArgumentException::class);
+        $this->expectExceptionMessage('An OAuth2 token provider needs a lock factory to present a refresh token.');
+
+        new TokenProvider($this->createEndpoint(), new RefreshTokenGrant(new RefreshTokenStore('user-42', 'refresh-1')), $withPool ? $this->createPool() : null, null, 60, $this->clock);
+    }
+
+    public function testPresentsARefreshTokenUnderItsLockWithoutAPool()
+    {
+        $held = false;
+        $lock = $this->createMock(SharedLockInterface::class);
+        $lock->expects($this->exactly(2))->method('acquire')->willReturnCallback(static function () use (&$held): bool {
+            return $held = true;
+        });
+        $lock->expects($this->exactly(2))->method('release')->willReturnCallback(static function () use (&$held): void {
+            $held = false;
+        });
+        $lockFactory = $this->createMock(LockFactory::class);
+        $lockFactory->expects($this->exactly(2))
+            ->method('createLock')
+            ->with($this->matchesRegularExpression('/^oauth_token_lock\.[0-9a-f]{64}$/'), 30.0, false)
+            ->willReturn($lock);
+        $store = $this->createMock(RefreshTokenStoreInterface::class);
+        $store->method('getKey')->willReturn('user-42');
+        $store->expects($this->exactly(2))->method('getRefreshToken')->willReturnCallback(function () use (&$held): string {
+            $this->assertTrue($held, 'The refresh token was read outside its lock.');
+
+            return 'refresh-1';
+        });
+        $store->expects($this->exactly(2))->method('saveRefreshToken')->willReturnCallback(function () use (&$held): void {
+            $this->assertTrue($held, 'The refresh token was saved outside its lock.');
+        });
+        $provider = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', 3600, 'refresh-2'), self::tokenResponse('access-2', 3600, 'refresh-3')), new RefreshTokenGrant($store), null, $lockFactory, 60, $this->clock);
+
+        $this->assertSame('access-1', $provider->getAccessToken()->getToken());
+        $this->assertSame('access-2', $provider->getAccessToken()->getToken());
+        $this->assertFalse($held);
+        $this->assertSame(2, $this->requests);
+    }
+
     public function testStopsWaitingForTheLockOfARefreshTokenOnceTheTokenIsInThePool()
     {
         $pool = $this->createPool();
         $store = new RefreshTokenStore('user-42', 'refresh-1');
-        $other = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', 3600, 'refresh-2')), new RefreshTokenGrant($store), $pool, null, 60, $this->clock);
+        $other = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', 3600, 'refresh-2')), new RefreshTokenGrant($store), $pool, new LockFactory(new InMemoryStore()), 60, $this->clock);
         $lock = $this->createMock(SharedLockInterface::class);
         $lock->expects($this->once())->method('acquire')->willReturnCallback(static function () use ($other): bool {
             $other->getAccessToken();
@@ -1075,10 +1117,10 @@ class TokenProviderTest extends TestCase
      * The tokens expire within the margin, so that each call requests one.
      */
     #[DataProvider('providePaths')]
-    public function testSavesTheRefreshTokenTheServerIssuesInPlaceOfTheOnePresented(bool $withPool, bool $withLock)
+    public function testSavesTheRefreshTokenTheServerIssuesInPlaceOfTheOnePresented(bool $withPool)
     {
         $store = new RefreshTokenStore('user-42', 'refresh-1');
-        $provider = $this->createRefreshingProvider($store, $withPool ? $this->createPool() : null, $withLock, self::tokenResponse('access-1', 30, 'refresh-2'), self::tokenResponse('access-2', 30, 'refresh-3'));
+        $provider = $this->createRefreshingProvider($store, $withPool ? $this->createPool() : null, self::tokenResponse('access-1', 30, 'refresh-2'), self::tokenResponse('access-2', 30, 'refresh-3'));
 
         $this->assertSame('access-1', $provider->getAccessToken()->getToken());
         $this->assertSame('access-2', $provider->getAccessToken()->getToken());
@@ -1090,10 +1132,10 @@ class TokenProviderTest extends TestCase
      * The tokens expire within the margin, so that each call requests one.
      */
     #[DataProvider('providePaths')]
-    public function testLeavesTheStoreAloneWhenTheServerIssuesNoRefreshToken(bool $withPool, bool $withLock)
+    public function testLeavesTheStoreAloneWhenTheServerIssuesNoRefreshToken(bool $withPool)
     {
         $store = new RefreshTokenStore('user-42', 'refresh-1');
-        $provider = $this->createRefreshingProvider($store, $withPool ? $this->createPool() : null, $withLock, self::tokenResponse('access-1', 30), self::tokenResponse('access-2', 30));
+        $provider = $this->createRefreshingProvider($store, $withPool ? $this->createPool() : null, self::tokenResponse('access-1', 30), self::tokenResponse('access-2', 30));
 
         $this->assertSame('access-1', $provider->getAccessToken()->getToken());
         $this->assertSame('access-2', $provider->getAccessToken()->getToken());
@@ -1103,20 +1145,18 @@ class TokenProviderTest extends TestCase
 
     public static function providePaths(): iterable
     {
-        yield 'without a pool' => [false, false];
-        yield 'with a pool' => [true, false];
-        yield 'with a pool and a lock' => [true, true];
+        yield 'without a pool' => [false];
+        yield 'with a pool' => [true];
     }
 
-    #[DataProvider('provideLocks')]
-    public function testSavesTheRefreshTokenBeforeKeepingOrReturningTheToken(bool $withLock)
+    public function testSavesTheRefreshTokenBeforeKeepingOrReturningTheToken()
     {
         $pool = $this->createPool();
         $store = $this->createStub(RefreshTokenStoreInterface::class);
         $store->method('getKey')->willReturn('user-42');
         $store->method('getRefreshToken')->willReturn('refresh-1');
         $store->method('saveRefreshToken')->willThrowException(new \RuntimeException('The store is down.'));
-        $provider = $this->createRefreshingProvider($store, $pool, $withLock, self::tokenResponse('access-1', 3600, 'refresh-2'));
+        $provider = $this->createRefreshingProvider($store, $pool, self::tokenResponse('access-1', 3600, 'refresh-2'));
 
         try {
             $provider->getAccessToken();
@@ -1139,7 +1179,7 @@ class TokenProviderTest extends TestCase
     {
         $pool = $this->createPool();
         $store = new RefreshTokenStore('user-42', 'refresh-1');
-        $provider = $this->createRefreshingProvider($store, $pool, true, $response);
+        $provider = $this->createRefreshingProvider($store, $pool, $response);
 
         try {
             $provider->getAccessToken();
@@ -1164,7 +1204,7 @@ class TokenProviderTest extends TestCase
     public function testSavesNothingFromARefusedResponseWithoutAUsableRefreshToken(MockResponse $response, string $message)
     {
         $store = new RefreshTokenStore('user-42', 'refresh-1');
-        $provider = $this->createRefreshingProvider($store, $this->createPool(), true, $response);
+        $provider = $this->createRefreshingProvider($store, $this->createPool(), $response);
 
         try {
             $provider->getAccessToken();
@@ -1189,7 +1229,7 @@ class TokenProviderTest extends TestCase
     {
         $pool = $this->createPool();
         $store = new RefreshTokenStore('user-42', 'refresh-1');
-        $provider = $this->createRefreshingProvider($store, $pool, true, $response);
+        $provider = $this->createRefreshingProvider($store, $pool, $response);
 
         try {
             $provider->getAccessToken();
@@ -1212,7 +1252,7 @@ class TokenProviderTest extends TestCase
     public function testAnInvalidGrantErrorIsThrownAsItIs()
     {
         $store = new RefreshTokenStore('user-42', 'refresh-1');
-        $provider = $this->createRefreshingProvider($store, $this->createPool(), true, new JsonMockResponse(['error' => 'invalid_grant', 'error_description' => 'The refresh token was revoked.'], ['http_code' => 400]));
+        $provider = $this->createRefreshingProvider($store, $this->createPool(), new JsonMockResponse(['error' => 'invalid_grant', 'error_description' => 'The refresh token was revoked.'], ['http_code' => 400]));
 
         try {
             $provider->getAccessToken();
@@ -1230,7 +1270,7 @@ class TokenProviderTest extends TestCase
     public function testARenewalInTheRefreshWindowSavesTheRefreshTokenTheServerIssues(MockResponse $response, string $accessToken)
     {
         $store = new RefreshTokenStore('user-42', 'refresh-1');
-        $provider = $this->createRefreshingProvider($store, $this->createPool(), true, self::tokenResponse('access-1', 3600, 'refresh-2'), $response);
+        $provider = $this->createRefreshingProvider($store, $this->createPool(), self::tokenResponse('access-1', 3600, 'refresh-2'), $response);
 
         $this->assertSame('access-1', $provider->getAccessToken()->getToken());
 
@@ -1257,7 +1297,7 @@ class TokenProviderTest extends TestCase
         $store->method('getRefreshToken')->willReturn('refresh-1');
         $store->method('saveRefreshToken')->willThrowException(new HttpClientTransportException('The store is unreachable.'));
         $pool = $this->createPool();
-        $provider = $this->createRefreshingProvider($store, $pool, true, self::tokenResponse('access-1'), self::tokenResponse('access-2', 3600, 'refresh-2'));
+        $provider = $this->createRefreshingProvider($store, $pool, self::tokenResponse('access-1'), self::tokenResponse('access-2', 3600, 'refresh-2'));
 
         $this->assertSame('access-1', $provider->getAccessToken()->getToken());
 
@@ -1292,6 +1332,10 @@ class TokenProviderTest extends TestCase
     {
         foreach (self::provideGrantsIssuedARefreshToken() as $grantName => [$grant]) {
             foreach (self::provideLocks() as $lockName => [$withLock]) {
+                if ('refresh_token' === $grantName && !$withLock) {
+                    continue;
+                }
+
                 yield $grantName.' '.$lockName => [$grant, $withLock];
             }
         }
@@ -1300,7 +1344,7 @@ class TokenProviderTest extends TestCase
     #[DataProvider('provideGrantsIssuedARefreshToken')]
     public function testReturnsNoRefreshTokenWithoutAPool(\Closure $grant)
     {
-        $provider = new TokenProvider($this->createEndpoint(self::fullTokenResponse()), $grant(), null, null, 60, $this->clock);
+        $provider = new TokenProvider($this->createEndpoint(self::fullTokenResponse()), $grant(), null, new LockFactory(new InMemoryStore()), 60, $this->clock);
 
         $this->assertEquals(new AccessToken('access-1', 'Bearer', new \DateTimeImmutable('2026-12-24 11:00:00 UTC'), ['read'], null, ['id_token' => 'id-1']), $provider->getAccessToken());
     }
@@ -1320,8 +1364,9 @@ class TokenProviderTest extends TestCase
         $this->clock = new MockClock();
         $pool = new ArrayAdapter(0, true, 0, 0, $this->clock);
         $store = new RefreshTokenStore('user-42', 'refresh-1');
-        $first = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', 3600, 'refresh-2')), new RefreshTokenGrant($store), $pool, null, 60, $this->clock);
-        $second = new TokenProvider($this->createEndpoint(self::tokenResponse('access-2', 3600, 'refresh-3')), new RefreshTokenGrant($store), $pool, null, 60, $this->clock);
+        $lockFactory = new LockFactory(new InMemoryStore());
+        $first = new TokenProvider($this->createEndpoint(self::tokenResponse('access-1', 3600, 'refresh-2')), new RefreshTokenGrant($store), $pool, $lockFactory, 60, $this->clock);
+        $second = new TokenProvider($this->createEndpoint(self::tokenResponse('access-2', 3600, 'refresh-3')), new RefreshTokenGrant($store), $pool, $lockFactory, 60, $this->clock);
 
         $this->assertSame('access-1', $first->getAccessToken()->getToken());
         $this->assertSame('access-1', $second->getAccessToken()->getToken());
@@ -1514,7 +1559,7 @@ class TokenProviderTest extends TestCase
         $tokenType = $dpop ? new DpopTokenType(new DpopProofFactory(new JWK($dpopKey), 'ES256')) : null;
         $endpoint = new TokenEndpoint($this->createHttpClient($response), $url, $clientId, $clientAuthentication ?? new ClientSecretPost('client-secret'), $tokenType, [], $this->clock);
 
-        return new TokenProvider($endpoint, $grant, $pool, null, 60, $this->clock);
+        return new TokenProvider($endpoint, $grant, $pool, $grant instanceof RefreshTokenGrant ? new LockFactory(new InMemoryStore()) : null, 60, $this->clock);
     }
 
     private function createProviderPresenting(CacheItemPoolInterface $pool, string $accessToken, BoundTokenTypeInterface $tokenType): TokenProvider
@@ -1525,9 +1570,9 @@ class TokenProviderTest extends TestCase
         return new TokenProvider($endpoint, new ClientCredentialsGrant(), $pool, null, 60, $this->clock);
     }
 
-    private function createRefreshingProvider(RefreshTokenStoreInterface $store, ?CacheItemPoolInterface $pool, bool $withLock, MockResponse ...$responses): TokenProvider
+    private function createRefreshingProvider(RefreshTokenStoreInterface $store, ?CacheItemPoolInterface $pool, MockResponse ...$responses): TokenProvider
     {
-        return new TokenProvider($this->createEndpoint(...$responses), new RefreshTokenGrant($store), $pool, $withLock ? new LockFactory(new InMemoryStore()) : null, 60, $this->clock);
+        return new TokenProvider($this->createEndpoint(...$responses), new RefreshTokenGrant($store), $pool, new LockFactory(new InMemoryStore()), 60, $this->clock);
     }
 
     private function createEndpoint(MockResponse ...$responses): TokenEndpoint

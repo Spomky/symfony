@@ -13,7 +13,7 @@ CHANGELOG
  * Add `TokenProviderInterface` and `TokenProvider`, which keeps the access tokens of a client, without their refresh token, in a cache pool shared by every instance and, with a lock factory, renews them before they expire, and `BoundTokenTypeInterface`, which `DpopTokenType` implements
  * Add `AccessTokenHttpClient`, which presents the access token of a `TokenProviderInterface` on the requests made under a base URI
  * Add `SecurityOAuthBundle` and its `security_oauth` configuration, which declares OAuth clients and the HTTP clients presenting their access tokens, and `AccessTokenTypeFactoryInterface`, `ClientAuthenticationFactoryInterface` and `GrantFactoryInterface`, autoconfigured with the `security_oauth.access_token_type_factory`, `security_oauth.client_authentication_factory` and `security_oauth.grant_factory` tags
- * Add `RefreshTokenGrant`, which presents the refresh token of a `RefreshTokenStoreInterface`, where `TokenProvider` saves the one the server issues in its place, and which `TokenProvider` presents only under its lock when given a lock factory
+ * Add `RefreshTokenGrant`, which presents the refresh token of a `RefreshTokenStoreInterface`, where `TokenProvider` saves the one the server issues in its place, and which `TokenProvider` takes only with a lock factory, presenting the refresh token under the lock
  * Add `TokenEndpoint::requestDeviceAuthorization()`, which returns a `DeviceAuthorization`, and `DeviceCodeGrant`, for the device authorization grant of RFC 8628
  * Add `TokenExchangeGrant`, for the token exchange grant of RFC 8693, which reads its subject token and its actor token from a `TokenSourceInterface` for each request
  * Accept the issuer identifier as a string in `PrivateKeyJwt` and `ClientSecretJwt`

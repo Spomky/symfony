@@ -37,14 +37,15 @@ use Symfony\Contracts\HttpClient\Exception\ExceptionInterface as HttpClientExcep
  *
  * With a lock factory on a store every instance shares, one instance requests a new token while the others wait a bounded time for it.
  * Without one, or once the wait is over, each instance requests its own.
- * With a RefreshTokenGrant, the others wait as long as the lock lives, and an instance that cannot get it throws a TokenRequestException rather than present the refresh token.
+ * A RefreshTokenGrant requires a lock factory, and its refresh token is presented only under the lock, with a pool or without.
+ * The others wait as long as the lock lives, and an instance that cannot get it throws a TokenRequestException rather than present the refresh token.
  * The server may take a refresh token presented twice for a replay, and revoke the one it just issued (RFC 9700, Section 4.14.2).
  *
  * With a lock factory, a token enters its refresh window once 80% of its time in the pool has passed.
  * The instance that then gets the lock without waiting requests a new token, while the others return the kept one, as does that instance when the request fails.
  * After such a failure, no instance tries again for that token before half the time it has left in the pool has passed, a second at least.
  *
- * Without a pool, each call requests a token, invalidate() does nothing, and the lock factory is not used.
+ * Without a pool, each call requests a token, invalidate() does nothing, and the lock factory is used only for a RefreshTokenGrant.
  *
  * With a token endpoint read from the metadata of the authorization server, a token is kept under the issuer and the metadata URL, so that a kept token stays usable while the metadata cannot be read.
  * Metadata that cannot be read in the refresh window is a failed request.
@@ -98,12 +99,16 @@ final class TokenProvider implements TokenProviderInterface
         if (null !== $defaultLifetime && 0 >= $defaultLifetime) {
             throw new InvalidArgumentException('The default lifetime of the tokens of an OAuth2 token provider must be a positive number of seconds.');
         }
+
+        if (null === $lockFactory && $grant instanceof RefreshTokenGrant) {
+            throw new InvalidArgumentException('An OAuth2 token provider needs a lock factory to present a refresh token.');
+        }
     }
 
     public function getAccessToken(): AccessToken
     {
         if (null === $this->pool) {
-            return $this->requestToken();
+            return null !== $this->lockFactory && $this->grant instanceof RefreshTokenGrant ? $this->refreshUnderLock($this->lockFactory) : $this->requestToken();
         }
 
         $hash = $this->hashKey();
@@ -193,12 +198,12 @@ final class TokenProvider implements TokenProviderInterface
     }
 
     /**
-     * Waits a bounded time for the lock, as long as the lock lives with a RefreshTokenGrant, and stops waiting once another instance has stored a token.
+     * Waits a bounded time for the lock, as long as the lock lives with a RefreshTokenGrant, and stops waiting once another instance has stored a token under the given key, if any.
      *
      * A lock store that fails counts as a lock not acquired, the lock being there to save requests and not to get a token.
      * With a RefreshTokenGrant, the lock protects the refresh token, so a lock store that fails throws.
      */
-    private function acquire(LockInterface $lock, string $key): bool
+    private function acquire(LockInterface $lock, ?string $key): bool
     {
         $deadline = microtime(true) + ($this->grant instanceof RefreshTokenGrant ? self::LOCK_TTL : self::LOCK_WAIT);
 
@@ -210,7 +215,7 @@ final class TokenProvider implements TokenProviderInterface
 
                 usleep(self::LOCK_RETRY_DELAY);
 
-                if ($this->pool->hasItem($key)) {
+                if (null !== $key && $this->pool->hasItem($key)) {
                     return false;
                 }
             }
@@ -223,6 +228,24 @@ final class TokenProvider implements TokenProviderInterface
         }
 
         return true;
+    }
+
+    /**
+     * Requests a token with a RefreshTokenGrant under its lock, without a pool to keep it in.
+     */
+    private function refreshUnderLock(LockFactory $lockFactory): AccessToken
+    {
+        $lock = $lockFactory->createLock('oauth_token_lock.'.$this->hashKey(), self::LOCK_TTL, false);
+
+        if (!$this->acquire($lock, null)) {
+            throw self::createLockNotAcquiredException();
+        }
+
+        try {
+            return $this->requestToken();
+        } finally {
+            $this->release($lock);
+        }
     }
 
     /**

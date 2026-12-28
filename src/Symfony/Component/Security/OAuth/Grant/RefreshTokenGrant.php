@@ -15,8 +15,8 @@ namespace Symfony\Component\Security\OAuth\Grant;
  * The refresh token grant of RFC 6749, Section 6, for a client acting on behalf of a resource owner.
  *
  * The refresh token is read from the store for each request, and TokenProvider saves there the one the server issues in its place.
- * With strict refresh token rotation, two instances that share no lock can present the same refresh token, which the server may take for a replay and answer by revoking the one it just issued (RFC 9700, Section 4.14.2).
- * With a lock factory, TokenProvider presents it only under its lock.
+ * TokenProvider requires a lock factory with this grant, and presents the refresh token only under its lock.
+ * Two instances presenting the same refresh token could otherwise have it taken for a replay, and the server revoke the one it just issued (RFC 9700, Section 4.14.2).
  * A refresh token issued to a public client with a DPoP proof is bound to its key, so the proof goes with each refresh (RFC 9449, Section 5).
  *
  * @see https://datatracker.ietf.org/doc/html/rfc6749#section-6      Refreshing an access token
